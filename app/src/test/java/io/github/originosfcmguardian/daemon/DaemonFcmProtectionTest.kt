@@ -44,7 +44,9 @@ class DaemonFcmProtectionTest {
         var useHandoff = child
         var badHandoff = false
         var writes = 0
+        val retryFlags = mutableListOf<Boolean>()
         var arms = 0
+        var armDecline: GmsAutoArmReason? = null
         var pulses = 0
         var revoked = 0
         var finishWorker = true
@@ -131,7 +133,8 @@ class DaemonFcmProtectionTest {
             override fun disconnectedNetwork() = network
             override fun previousHeartbeatOwnerGone(value: HeartbeatSnapshot, cancelled: () -> Boolean) = oldAppGone && !cancelled()
             override fun recover(id: Long, uid: Int, binding: String, authorize: () -> Boolean,
-                cancelled: () -> Boolean, operation: FcmRecoveryOperation, fence: PrivilegedExecutionFence): FcmRecoveryResult {
+                cancelled: () -> Boolean, operation: FcmRecoveryOperation, fence: PrivilegedExecutionFence, retry: Boolean): FcmRecoveryResult {
+                retryFlags += retry
                 assertTrue(FcmRecoveryStore(domains.fcmRecovery).read().consumed(operation))
                 lastFence = fence
                 beforePrepare?.invoke()
@@ -147,6 +150,7 @@ class DaemonFcmProtectionTest {
             override fun arm(id: Long, uid: Int, generation: Long, binding: String, lifetime: GmsHeartbeatLifetime,
                 cancelled: () -> Boolean): GmsAutoArmResult {
                 assertTrue(domains.heartbeat.unsettledPending()); assertTrue(lifetime.alive()); arms++
+                armDecline?.let { return GmsAutoArmResult(null, it) }
                 return GmsAutoArmResult(GmsAutoSession("abcdefab-1234-1234-1234-123456789abc", generation, binding), GmsAutoArmReason.ARMED)
             }
             override fun heartbeat(id: Long, uid: Int, session: GmsAutoSession, attempt: String,
@@ -247,6 +251,80 @@ class DaemonFcmProtectionTest {
             f.readFailure = true
             assertEquals(DaemonFcmCycleStatus.UNAVAILABLE, f.poll().status)
             assertNull(f.engine.diagnosticObservation().recoveryReadiness)
+            assertEquals(GmsUnknown.BRIDGE_UNAVAILABLE,
+                (f.engine.diagnosticObservation().observation as GmsConnectionObservation.Unknown).reason)
+            f.readFailure = false
+            f.poll()
+            assertTrue(requireNotNull(f.engine.diagnosticObservation().recoveryReadiness).admitted)
+        }
+    }
+
+    @Test fun definiteTransientArmDeclineAutomaticallyResumesWithSameConsentAfterBackoff() = runBlocking {
+        for (reason in listOf(GmsAutoArmReason.NOT_ELIGIBLE, GmsAutoArmReason.BUSY,
+            GmsAutoArmReason.IDENTITY_CHANGED, GmsAutoArmReason.LIFETIME_ENDED)) {
+            Fixture(child = true).use { f ->
+                f.state = GcmConnectionState.REPORTED_CONNECTED
+                f.armDecline = reason
+                f.poll()
+                val waiting = requireNotNull(f.domains.heartbeat.read())
+                assertEquals(HeartbeatPause.WAITING_HOST, waiting.pause)
+                assertEquals(f.initialHeartbeat.durableConsent, waiting.durableConsent)
+                assertNull(waiting.pendingArm)
+                assertNull(waiting.resumeBlock)
+                assertNull(f.domains.heartbeat.coldBarrier())
+                assertEquals(1, f.arms)
+                f.useHandoff = false
+                f.armDecline = null
+                f.poll()
+                assertEquals(1, f.arms)
+                f.poll()
+                assertEquals(2, f.arms)
+                assertNotNull(f.domains.heartbeat.read()?.remoteSessionId)
+                assertEquals(0, f.pulses)
+                assertEquals(0, f.writes)
+                assertEquals(f.bundled, f.domains.fcmProtection.read())
+            }
+        }
+    }
+
+    @Test fun unknownArmAndUntrustedCallerStayFencedEvenAfterLongDelays() = runBlocking {
+        for (reason in listOf(GmsAutoArmReason.TIMED_OUT, GmsAutoArmReason.BRIDGE_UNAVAILABLE,
+            GmsAutoArmReason.MALFORMED_RESPONSE, GmsAutoArmReason.CALLER_UNAVAILABLE, GmsAutoArmReason.INVALID_REQUEST)) {
+            Fixture(child = true).use { f ->
+                f.state = GcmConnectionState.REPORTED_CONNECTED
+                f.armDecline = reason
+                f.poll()
+                f.armDecline = null
+                f.now.addAndGet(18_000_000L)
+                f.poll()
+                assertEquals(1, f.arms)
+                assertNotNull(f.domains.heartbeat.read()?.resumeBlock)
+                assertNotNull(f.domains.heartbeat.coldBarrier())
+                assertEquals(0, f.pulses)
+            }
+        }
+    }
+
+    @Test fun reconnectsRunOnExistingPollWithoutOpeningOrSettlingAnActiveObservationOnUiRefresh() = runBlocking {
+        Fixture().use { f ->
+            f.state = GcmConnectionState.REPORTED_DISCONNECTED
+            f.poll()
+            assertEquals(1, f.writes)
+            assertTrue(DaemonQuiescentHeartbeatSettlement.needsSettlement(f.root.snapshot()))
+            assertFalse(DaemonQuiescentHeartbeatSettlement.needsSettlement(f.root.snapshot(), liveSession = true))
+            repeat(3) { f.poll() }
+            assertEquals(1, f.writes)
+            f.poll()
+            assertEquals(2, f.writes)
+            val saved = FcmRecoveryStore(f.domains.fcmRecovery).read()
+            assertEquals(listOf(false, true), f.retryFlags)
+            assertEquals(2, saved.reconnect!!.attempts.size)
+            assertTrue(saved.reconnect.attempts.all { it.status == FcmRecoveryStatus.REQUESTED })
+            assertTrue(saved.events.any { it.reconnectBlock == FcmReconnectResult.COOLDOWN })
+            f.state = GcmConnectionState.REPORTED_CONNECTED
+            f.poll()
+            assertFalse(f.domains.fcmRecovery.read().mcsConsumed)
+            assertNotNull(f.domains.fcmRecovery.read().reconnect?.connectedAtMillis)
         }
     }
 

@@ -73,14 +73,14 @@ internal fun pushProtectionStatus(state: HomeUiState): String = when {
     state.automaticProtection.waitingForReconciliation -> "等待复检"
     state.automaticProtection.waitingForPrivilege -> "等待 Shizuku"
     state.automaticProtection.waitingForService -> "等待保护服务"
-    state.fcmProtection.storageBlocked -> "FCM 保护暂不可用"
+    state.fcmProtection.storageBlocked -> fcmProtectionIssueTitle(state.fcmProtection)
     state.fcmProtection.configured && (state.fcmProtection.requiresConfirmation ||
-        state.fcmProtection.confirmationFailure != null) -> "FCM 保护暂不可用"
+        state.fcmProtection.confirmationFailure != null) -> fcmProtectionIssueTitle(state.fcmProtection)
     !state.automaticProtection.enabled -> "等待保护恢复"
     !state.fcmProtection.configured -> if (state.pushActivation.pending) "正在开启 FCM 保护" else "FCM 保护未开启"
     state.fcmProtection.maintenance == FcmMaintenanceState.WAITING_HOST -> "等待保护恢复"
     state.fcmProtection.maintenance == FcmMaintenanceState.ACTIVE -> "保护已开启"
-    state.fcmProtection.maintenance == FcmMaintenanceState.RECONFIRM -> "FCM 保护暂不可用"
+    state.fcmProtection.maintenance == FcmMaintenanceState.RECONFIRM -> fcmProtectionIssueTitle(state.fcmProtection)
     state.fcmProtection.maintenance == FcmMaintenanceState.WAITING_CONNECTED -> "已开启，等待 FCM 连接"
     else -> "等待保护恢复"
 }
@@ -94,7 +94,7 @@ private fun pushProtectionNotice(state: HomeUiState): String? = when {
         state.fcmProtection.confirmationFailure != null ||
         state.fcmProtection.configured && (state.fcmProtection.requiresConfirmation ||
             state.fcmProtection.maintenance == FcmMaintenanceState.RECONFIRM)) ->
-        fcmProtectionGuidance(state.fcmProtection).takeIf { it.isNotBlank() } ?: "FCM 保护暂不可用"
+        fcmProtectionGuidance(state.fcmProtection).ifBlank { fcmProtectionIssueTitle(state.fcmProtection) }
     else -> null
 }
 

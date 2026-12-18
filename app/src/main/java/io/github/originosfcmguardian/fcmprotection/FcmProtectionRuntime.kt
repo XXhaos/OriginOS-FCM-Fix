@@ -19,6 +19,13 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.atomic.AtomicBoolean
 
+enum class FcmProtectionIssue(val detail: String) {
+    STORAGE("暂时无法读取保护记录。若持续出现，请导出诊断报告。"),
+    SETUP_INCOMPLETE("FCM 保护设置不完整，已保留原有开关。"),
+    GOOGLE_IDENTITY("Google Play 服务或开机状态已变化，正在核验已有授权。"),
+    MAINTENANCE_PENDING("上次心跳结果待核对。核对完成前不会重复发送。"),
+    MAINTENANCE_BLOCKED("心跳维护已暂停，等待恢复运行条件。")
+}
 enum class FcmMaintenanceState { WAITING_CONNECTED, ACTIVE, WAITING_HOST, RECONFIRM, STOP_PENDING, OFF }
 enum class FcmProtectionConfirmationFailure(val detail: String) {
     HOST_UNAVAILABLE("尚未开启：实际保护宿主尚未就绪，请稍后重试。"),
@@ -43,7 +50,7 @@ data class FcmProtectionUiState(val configured: Boolean = false, val busy: Boole
     val maintenance: FcmMaintenanceState = FcmMaintenanceState.OFF, val recoveryReady: Boolean = false,
     val detail: String = "尚未开启；旧的分开授权不会自动升级。", val latestObservation: GmsConnectionObservation? = null,
     val confirmationFailure: FcmProtectionConfirmationFailure? = null,
-    val initialReadFailure: FcmInitialReadFailure? = null)
+    val initialReadFailure: FcmInitialReadFailure? = null, val issue: FcmProtectionIssue? = null)
 
 /** One bundled owner, existing host/polls only. Branch engines retain their original uncertainty barriers. */
 object FcmProtectionRuntime {
@@ -136,20 +143,24 @@ object FcmProtectionRuntime {
             !ready() -> FcmMaintenanceState.WAITING_HOST
             else -> FcmMaintenanceState.WAITING_CONNECTED
         }
-        val confirmation = consent.configured && (!consent.recoveryPrepared || maintenance == FcmMaintenanceState.RECONFIRM ||
-            sample != null && !consent.accepts(sample, true))
+        val issue = when {
+            !consent.configured -> null
+            !consent.recoveryPrepared -> FcmProtectionIssue.SETUP_INCOMPLETE
+            maintenance == FcmMaintenanceState.RECONFIRM -> FcmProtectionIssue.MAINTENANCE_BLOCKED
+            sample != null && !consent.accepts(sample, true) -> FcmProtectionIssue.GOOGLE_IDENTITY
+            else -> null
+        }
         mutable.update { current -> current.copy(configured = consent.configured, maintenance = maintenance,
-            recoveryReady = recoveryReady, requiresConfirmation = confirmation, confirmationFailure = failure,
+            recoveryReady = recoveryReady, requiresConfirmation = issue != null, confirmationFailure = failure, issue = issue,
             detail = when {
                 current.storageBlocked -> "授权记录不可确认，FCM 保护已暂停。"
                 failure != null -> failure.detail
                 !consent.configured -> "尚未开启；需要新的统一确认，旧授权不自动升级。"
                 maintenance == FcmMaintenanceState.STOP_PENDING -> "旧维护会话停止待确认，不能绕过或重发。"
-                confirmation && !recoveryReady -> "恢复分支需重新确认当前开机/安装身份；维护分支仅按原安全条件接续。"
-                maintenance == FcmMaintenanceState.RECONFIRM -> "维护结果或授权不明，需明确重新确认；旧请求不重发。"
+                issue != null -> issue.detail
                 !ready() -> "已保存统一授权；等待实际自动保护与外置 Shizuku 就绪。"
-                maintenance == FcmMaintenanceState.ACTIVE -> "保护已开启：完整连接时低频维护；精确服务缺失时每次只尝试一次。"
-                else -> "保护已开启；维护等待完整连接，缺失恢复按资格单次尝试。"
+                maintenance == FcmMaintenanceState.ACTIVE -> "正在维护 FCM 连接。"
+                else -> "保护已开启，等待 FCM 连接。"
             }) }
     }
     private fun blocked() {

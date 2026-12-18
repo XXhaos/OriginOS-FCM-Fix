@@ -255,6 +255,40 @@ class FcmRecoveryRunnerTest {
             assertEquals(FcmRecoveryReason.BUSY, runner.request(2, 10333, binding(port), { true }, { false }).reason)
         } finally { release.countDown(); runner.close() }
     }
+    @Test fun interruptedWaitCannotLeaveAWorkerWithLateDispatchPermission() {
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val finished = CountDownLatch(1)
+        val port = Port()
+        val launched = AtomicReference(false)
+        val runner = FcmRecoveryRunner({ port }, { launched.set(true); Child() })
+        val result = AtomicReference<FcmRecoveryResult>()
+        val fence = object : PrivilegedExecutionFence {
+            override fun prepare() = true
+            override fun start(launch: () -> Process) = launch()
+            override fun workerSettled(value: PrivilegedExecutionSettlement) { finished.countDown() }
+        }
+        port.duringSender = {
+            started.countDown()
+            while (release.count > 0) try { release.await() } catch (_: InterruptedException) {}
+        }
+        val caller = Thread {
+            result.set(runner.requestGuarded(1, 10333, binding(port), { true }, { false },
+                FcmRecoveryOperation.SERVICE_ABSENT_SEND, fence))
+        }
+        try {
+            caller.start()
+            assertTrue(started.await(2, TimeUnit.SECONDS))
+            caller.interrupt()
+            caller.join(2000)
+            assertFalse(caller.isAlive)
+            assertEquals(FcmRecoveryStatus.NOT_SENT, result.get().status)
+            release.countDown()
+            assertTrue(finished.await(2, TimeUnit.SECONDS))
+            assertFalse(launched.get())
+        } finally { release.countDown(); runner.close() }
+    }
+
     @Test fun `OFF before dispatch entry wins and authority false after entry prevents child launch`() {
         val before = FcmRecoveryDispatchGate(); before.cancel()
         assertNull(before.dispatch({ false }, { error("no authorization") }, { error("no launch") }))
@@ -360,6 +394,27 @@ class FcmRecoveryRunnerTest {
         port.mcsDuringTarget = { if (port.mcsReads == 2) port.uid++ }
         assertEquals(FcmRecoveryReason.IDENTITY_CHANGED, request().reason)
         assertEquals(3, mcs); assertEquals(0, send)
+    }
+
+    @Test fun retryRequiresCompleteSocketEvidenceOnBothFreshReadsBeforeAdmission() {
+        for (mode in 0..3) {
+            val port = Port().apply {
+                state = GcmConnectionState.REPORTED_DISCONNECTED
+                if (mode == 0) socketCompleteness = SourceCompleteness.UNAVAILABLE
+                if (mode == 1) mcsDuringTarget = { socketCompleteness = SourceCompleteness.PARTIAL }
+                if (mode == 2) mcsDuringTarget = { socketMatched = true }
+            }
+            var launches = 0
+            var grants = 0
+            val runner = FcmRecoveryRunner({ port }, { error("wrong command") }, mcsLaunch = { launches++; Child(true) })
+            try {
+                val result = runner.requestGuarded(1, 10333, binding(port), { grants++; true }, { false },
+                    FcmRecoveryOperation.PRESENT_DISCONNECTED_MCS, null, retry = true)
+                assertEquals(if (mode == 3) FcmRecoveryStatus.REQUESTED else FcmRecoveryStatus.NOT_SENT, result.status)
+                assertEquals(if (mode == 3) 1 else 0, launches)
+                assertEquals(launches, grants)
+            } finally { runner.close() }
+        }
     }
 
     @Test fun `allowed MCS attempt still reports command denial without request acceptance`() {

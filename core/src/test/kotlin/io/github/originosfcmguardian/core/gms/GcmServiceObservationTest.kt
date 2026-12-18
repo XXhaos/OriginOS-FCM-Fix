@@ -120,6 +120,30 @@ class GcmServiceObservationTest {
         assertUnknown(dump("true") + "\n".repeat(GcmServiceParser.MAX_LINES), SourceCompleteness.TRUNCATED)
         assertUnknown(dump("true") + "x".repeat(GcmServiceParser.MAX_BYTES) + "\n", SourceCompleteness.TRUNCATED)
     }
+    @Test fun malformedDumpGetsOneIndependentReadWithoutRetryingDeniedOrCleanResults() {
+        var launches = 0
+        val recovered = GcmServiceProcessReader.readFresh({ false }) {
+            Child(if (++launches == 1) header else dump("false"))
+        }
+        assertEquals(2, launches)
+        assertEquals(GcmConnectionState.REPORTED_DISCONNECTED, recovered.state)
+        launches = 0
+        val ambiguous = GcmServiceProcessReader.readFresh({ false }) {
+            launches++
+            Child(if (launches == 1) header else "  Is client connected: true\n")
+        }
+        assertEquals(2, launches)
+        assertEquals(SourceCompleteness.MALFORMED, ambiguous.completeness)
+        for (line in listOf(dump("true"), "Permission Denial\n", "No services match: ${GcmServiceParser.COMPONENT}\n")) {
+            launches = 0
+            GcmServiceProcessReader.readFresh({ false }) { launches++; Child(line) }
+            assertEquals(1, launches)
+        }
+        launches = 0
+        GcmServiceProcessReader.readFresh({ launches > 0 }) { launches++; Child(header) }
+        assertEquals(1, launches)
+    }
+
     private class Child(text: String = "", errors: String = "", private val exit: Int = 0,
                         private var alive: Boolean = false) : Process() {
         var destroyed = false

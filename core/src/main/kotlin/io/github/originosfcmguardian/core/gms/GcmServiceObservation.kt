@@ -114,6 +114,23 @@ object GcmServiceParser {
  * A child process can be destroyed; an unrelated stuck system Binder call cannot. */
 object GcmServiceProcessReader {
     const val BUDGET_MILLIS = 3_000L
+    /** A malformed, successfully exited dump may be transient. Read one independent replacement
+     * on the same worker and deadline. Never combine partial output or retry a privileged write. */
+    fun readFresh(interrupted: () -> Boolean, launch: () -> Process): GcmServiceSource {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(BUDGET_MILLIS)
+        fun cancelled() = Thread.currentThread().isInterrupted || interrupted()
+        fun attempt(): GcmServiceSource {
+            if (cancelled()) return GcmServiceParser.unknown(SourceCompleteness.CANCELLED)
+            if (System.nanoTime() >= deadline) return GcmServiceParser.unknown(SourceCompleteness.TIMED_OUT)
+            val process = launch()
+            val remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()).coerceIn(1, BUDGET_MILLIS)
+            return read(process, { cancelled() || System.nanoTime() >= deadline }, remaining)
+        }
+        val first = attempt()
+        return if (first.completeness == SourceCompleteness.MALFORMED && !cancelled() &&
+            deadline - System.nanoTime() >= TimeUnit.MILLISECONDS.toNanos(100)) attempt() else first
+    }
+
     fun read(process: Process, interrupted: () -> Boolean, budgetMillis: Long = BUDGET_MILLIS): GcmServiceSource {
         require(budgetMillis in 1..BUDGET_MILLIS)
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(budgetMillis)

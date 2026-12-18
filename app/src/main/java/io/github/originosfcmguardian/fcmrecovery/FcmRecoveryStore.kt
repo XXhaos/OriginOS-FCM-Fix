@@ -16,20 +16,23 @@ data class FcmRecoveryEvent(val atMillis: Long, val elapsedMillis: Long, val act
     val status: FcmRecoveryStatus? = null, val reason: FcmRecoveryReason? = null,
     val eligibility: FcmRecoveryEligibility = if (eligible) FcmRecoveryEligibility.ELIGIBLE else FcmRecoveryEligibility.HOST_UNAVAILABLE,
     val observationUnknownReason: GmsUnknown? = null, val power: FcmPowerReference? = null,
-    val operation: FcmRecoveryOperation? = null) {
+    val operation: FcmRecoveryOperation? = null, val network: FcmNetwork = FcmNetwork.UNKNOWN,
+    val reconnectBlock: FcmReconnectResult? = null) {
     init { require(atMillis > 0 && elapsedMillis >= 0 && (status == null) == (reason == null)) }
 }
 data class FcmRecoveryUiState(val configured: Boolean = false, val busy: Boolean = false,
     val storageBlocked: Boolean = false, val requiresConfirmation: Boolean = false,
-    val detail: String = "尚未开启；每次缺失或断开分别只尝试一次，不保证通知送达。",
+    val detail: String = "尚未开启。服务缺失时尝试一次，持续断开时有限重试。通知送达取决于网络和应用。",
     val events: List<FcmRecoveryEvent> = emptyList(),
-    val episodesSnapshot: FcmRecoveryEpisodeSnapshot = FcmRecoveryEpisodeSnapshot())
+    val episodesSnapshot: FcmRecoveryEpisodeSnapshot = FcmRecoveryEpisodeSnapshot(),
+    val reconnectAttempts: List<FcmReconnectAttempt> = emptyList(), val reconnectedAtMillis: Long? = null)
 
 internal data class FcmRecoverySnapshot(val configured: Boolean = false, val binding: String? = null,
     val consumed: Boolean = false, val consumedBoot: String? = null, val consumedAt: Long = 0,
     val consumedElapsed: Long = 0, val events: List<FcmRecoveryEvent> = emptyList(), val powerSampleAtMillis: Long? = null,
     val mcsConsumed: Boolean = false, val mcsConsumedBoot: String? = null,
-    val mcsConsumedAt: Long = 0, val mcsConsumedElapsed: Long = 0) {
+    val mcsConsumedAt: Long = 0, val mcsConsumedElapsed: Long = 0,
+    val reconnect: FcmReconnectWindow? = null) {
     fun consumed(operation: FcmRecoveryOperation) = if (operation == FcmRecoveryOperation.SERVICE_ABSENT_SEND) consumed else mcsConsumed
 }
 internal interface FcmRecoveryStorage {
@@ -72,7 +75,7 @@ internal class FcmRecoveryStore(private val storage: FcmRecoveryStorage) {
         if (operation == FcmRecoveryOperation.PRESENT_DISCONNECTED_MCS) {
             val next = old.copy(mcsConsumed = true, mcsConsumedBoot = sample.bootId,
                 mcsConsumedAt = sample.gcmService.observedAtMillis ?: return null,
-                mcsConsumedElapsed = sample.gcmService.elapsedRealtimeMillis ?: return null)
+                mcsConsumedElapsed = sample.gcmService.elapsedRealtimeMillis ?: return null, reconnect = null)
             storage.markMcsConsumed(next); storage.write(next); return read()
         }
         val next = old.copy(consumed = true, consumedBoot = sample.bootId,
@@ -81,19 +84,53 @@ internal class FcmRecoveryStore(private val storage: FcmRecoveryStorage) {
         storage.markConsumed(next) // Must be durable even if the following atomic document write tears.
         storage.write(next); return read()
     }
+    /** The independent marker stays in place until a newer connected sample. Persist each new
+     * reservation before handing it to the runner, including a deliberately empty result. */
+    @Synchronized fun reserveReconnect(sample: GmsConnectionObservation.Sample, now: Long, network: FcmNetwork,
+        expected: FcmReconnectTrigger): FcmReconnectWindow? {
+        val old = read()
+        if (FcmReconnectPolicy.plan(old, sample, now, network).trigger != expected) return null
+        val attempt = FcmReconnectAttempt(sample.gcmService.observedAtMillis ?: return null,
+            sample.gcmService.elapsedRealtimeMillis ?: return null, expected, network)
+        val window = if (old.mcsConsumed) {
+            val present = old.reconnect ?: return null
+            present.copy(attempts = present.attempts + attempt)
+        } else FcmReconnectWindow(requireNotNull(old.binding), sample.bootId, listOf(attempt))
+        val first = window.attempts.first()
+        val next = old.copy(mcsConsumed = true, mcsConsumedBoot = sample.bootId, mcsConsumedAt = first.atMillis,
+            mcsConsumedElapsed = first.elapsedMillis, reconnect = window)
+        if (!old.mcsConsumed) storage.markMcsConsumed(next.copy(reconnect = null))
+        storage.write(next)
+        val verified = read()
+        return window.takeIf { verified.configured && verified.reconnect == it && it.matches(verified) }
+    }
+
+    @Synchronized fun completeReconnect(reservation: FcmReconnectWindow, result: FcmRecoveryResult) {
+        val old = read()
+        if (result.operation != FcmRecoveryOperation.PRESENT_DISCONNECTED_MCS ||
+            !reservation.matches(old) || old.reconnect != reservation || reservation.attempts.last().status != null) return
+        val last = reservation.attempts.last().copy(status = result.status, reason = result.reason)
+        storage.write(old.copy(reconnect = reservation.copy(attempts = reservation.attempts.dropLast(1) + last)))
+    }
+
     @Synchronized fun rearm(sample: GmsConnectionObservation.Sample, now: Long, usableNetwork: Boolean,
         usableMcsNetwork: Boolean = usableNetwork): FcmRecoverySnapshot {
         val old = read()
         val newer = sample.gcmService.observedAtMillis?.let { it > old.consumedAt } == true &&
             (sample.bootId != old.consumedBoot || (sample.gcmService.elapsedRealtimeMillis ?: 0) > old.consumedElapsed)
-        val newerMcs = sample.gcmService.observedAtMillis?.let { it > old.mcsConsumedAt } == true &&
-            (sample.bootId != old.mcsConsumedBoot || (sample.gcmService.elapsedRealtimeMillis ?: 0) > old.mcsConsumedElapsed)
+        val window = old.reconnect?.takeIf { it.matches(old) }
+        val last = window?.attempts?.last()
+        val newerMcs = sample.gcmService.observedAtMillis?.let { it > (last?.atMillis ?: old.mcsConsumedAt) } == true &&
+            (sample.bootId != old.mcsConsumedBoot ||
+                (sample.gcmService.elapsedRealtimeMillis ?: 0) > (last?.elapsedMillis ?: old.mcsConsumedElapsed))
         if (!old.configured || old.binding != FcmRecoveryPolicy.binding(sample) ||
             !usableNetwork || !FcmRecoveryPolicy.reportedConnected(sample, now)) return old
         val clearAbsence = old.consumed && newer
         val clearMcs = old.mcsConsumed && newerMcs && usableMcsNetwork
         if (!clearAbsence && !clearMcs) return old
-        val next = old.copy(consumed = old.consumed && !clearAbsence, mcsConsumed = old.mcsConsumed && !clearMcs)
+        val next = old.copy(consumed = old.consumed && !clearAbsence, mcsConsumed = old.mcsConsumed && !clearMcs,
+            reconnect = if (clearMcs && window != null) window.copy(connectedAtMillis = sample.gcmService.observedAtMillis)
+                else old.reconnect)
         storage.write(next)
         if (clearAbsence) storage.clearConsumed()
         if (clearMcs) storage.clearMcsConsumed()
@@ -105,7 +142,12 @@ internal object FcmRecoveryStoreCodec {
     const val MAX_BYTES = 32_768
     fun encode(value: FcmRecoverySnapshot, legacyMarker: Boolean = false): ByteArray {
         val payload = ByteArrayOutputStream().also { buffer -> DataOutputStream(buffer).use { out ->
-            out.writeInt(0x46435231); out.writeInt(if (legacyMarker) 2 else 3)
+            val version = when {
+                legacyMarker -> 2
+                value.reconnect != null || value.events.any { it.network != FcmNetwork.UNKNOWN || it.reconnectBlock != null } -> 4
+                else -> 3
+            }
+            out.writeInt(0x46435231); out.writeInt(version)
             out.writeBoolean(value.configured); out.writeUTF(value.binding ?: "")
             out.writeBoolean(value.consumed); out.writeUTF(value.consumedBoot ?: "")
             out.writeLong(value.consumedAt); out.writeLong(value.consumedElapsed)
@@ -127,10 +169,15 @@ internal object FcmRecoveryStoreCodec {
                     out.writeUTF(p.processInstanceId ?: "")
                 }
                 if (!legacyMarker) out.writeUTF(e.operation?.name ?: "")
+                if (version >= 4) {
+                    out.writeUTF(e.network.name)
+                    out.writeUTF(e.reconnectBlock?.name.orEmpty())
+                }
             }
             if (!legacyMarker) {
                 out.writeBoolean(value.mcsConsumed); out.writeUTF(value.mcsConsumedBoot ?: "")
                 out.writeLong(value.mcsConsumedAt); out.writeLong(value.mcsConsumedElapsed)
+                if (version >= 4) out.writeReconnect(value.reconnect)
             }
         } }.toByteArray()
         return (payload + MessageDigest.getInstance("SHA-256").digest(payload)).also { require(it.size <= MAX_BYTES) }
@@ -141,7 +188,7 @@ internal object FcmRecoveryStoreCodec {
         require(MessageDigest.isEqual(MessageDigest.getInstance("SHA-256").digest(data), bytes.copyOfRange(data.size, bytes.size)))
         return DataInputStream(ByteArrayInputStream(data)).use { input ->
             require(input.readInt() == 0x46435231)
-            val version = input.readInt(); require(version in 1..3)
+            val version = input.readInt(); require(version in 1..4)
             val configured = input.readBoolean(); val binding = input.readUTF().ifEmpty { null }
             require(binding == null || binding.matches(Regex("[a-f0-9]{64}"))); require(!configured || binding != null)
             val consumed = input.readBoolean(); val boot = input.readUTF().ifEmpty { null }
@@ -168,7 +215,9 @@ internal object FcmRecoveryStoreCodec {
                         FcmPowerReference(percent, charging, plugged, interactive, idle, duration(), duration(), input.readUTF().ifEmpty { null })
                     }
                     event.copy(observationUnknownReason = unknown, power = power,
-                        operation = if (version >= 3) input.readUTF().ifEmpty { null }?.let(FcmRecoveryOperation::valueOf) else null)
+                        operation = if (version >= 3) input.readUTF().ifEmpty { null }?.let(FcmRecoveryOperation::valueOf) else null,
+                        network = if (version >= 4) FcmNetwork.valueOf(input.readUTF()) else FcmNetwork.UNKNOWN,
+                        reconnectBlock = if (version >= 4) input.readUTF().ifEmpty { null }?.let(FcmReconnectResult::valueOf) else null)
                 }
             }
             val mcs = if (version >= 3) input.readBoolean() else false
@@ -176,8 +225,9 @@ internal object FcmRecoveryStoreCodec {
             val mcsAt = if (version >= 3) input.readLong() else 0
             val mcsElapsed = if (version >= 3) input.readLong() else 0
             require(mcsAt >= 0 && mcsElapsed >= 0 && (mcsBoot == null || mcsBoot.matches(Regex("[a-f0-9-]{36}"))))
+            val reconnect = if (version >= 4) input.readReconnect() else null
             require(input.available() == 0); FcmRecoverySnapshot(configured, binding, consumed, boot, at, elapsed, events, powerAt,
-                mcs, mcsBoot, mcsAt, mcsElapsed)
+                mcs, mcsBoot, mcsAt, mcsElapsed, reconnect)
         }
     }
 }

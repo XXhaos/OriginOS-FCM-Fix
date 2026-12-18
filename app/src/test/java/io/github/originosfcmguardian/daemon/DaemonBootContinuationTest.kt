@@ -81,6 +81,28 @@ class DaemonBootContinuationTest {
             FcmRecoveryStoreCodec.encode(recovery.copy(binding = "c".repeat(64))))))
     }
 
+    @Test fun trustedGmsUpdateBeforeFirstHeartbeatPreservesUnusedPermitAndAllConsumedMarkers() {
+        val before = baseline(permit = true)
+        val changed = sample.copy(versionCode = sample.versionCode + 1, lastUpdateTime = sample.lastUpdateTime + 1)
+        val after = requireNotNull(rebind(before, changed))
+        val original = DaemonHeartbeatDerivationPermitCodec.decode(before.bytes(DaemonDomainRole.HEARTBEAT_DERIVATION)!!)
+        val renewed = DaemonHeartbeatDerivationPermitCodec.decode(after.bytes(DaemonDomainRole.HEARTBEAT_DERIVATION)!!)
+        assertEquals(original.copy(heartbeatBinding = gmsHeartbeatBindingDigest(changed),
+            recoveryBinding = FcmRecoveryPolicy.binding(changed)), renewed)
+        for (role in listOf(DaemonDomainRole.FCM_MCS_CONSUMED, DaemonDomainRole.FCM_CONSUMED, DaemonDomainRole.RECOVERY_COUNTS))
+            assertArrayEquals(before.bytes(role), after.bytes(role))
+        assertNull(DaemonHeartbeatDerivation.materialize(after, after.control, changed, newBoot, 10_000, 10_000, 8_000))
+        val ready = requireNotNull(DaemonHeartbeatDerivation.refreshUnusedHeartbeatPermit(after, after.control,
+            freshCaller, changed, newBoot, 10_000, 10_000, 8_000))
+        assertNotNull(DaemonHeartbeatDerivation.materialize(ready, ready.control, changed, newBoot, 10_000, 10_000, 8_000))
+        assertNull(rebind(before, changed.copy(signerSha256 = "b".repeat(64))))
+        for (bad in listOf(original.copy(used = true), original.copy(baselineDigest = "b".repeat(64)),
+            original.copy(heartbeatBinding = "c".repeat(64)))) {
+            assertNull(rebind(changed(before, DaemonDomainRole.HEARTBEAT_DERIVATION,
+                DaemonHeartbeatDerivationPermitCodec.encode(bad)), changed))
+        }
+    }
+
     @Test fun freshRealCallerRefreshesOnlyExistingUnusedPermitAfterExactBootRebind() {
         val before = baseline(permit = true)
         assertNull(DaemonHeartbeatDerivation.refreshUnusedHeartbeatPermit(before, before.control, freshCaller,

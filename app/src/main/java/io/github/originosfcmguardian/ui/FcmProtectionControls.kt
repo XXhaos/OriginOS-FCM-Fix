@@ -19,7 +19,7 @@ internal fun fcmProtectionHeadline(state: FcmProtectionUiState) = when {
     state.storageBlocked -> "记录异常 · 已暂停"
     state.busy -> "处理中…"
     state.configured && (state.requiresConfirmation || state.maintenance == FcmMaintenanceState.RECONFIRM ||
-        state.confirmationFailure != null) -> "FCM 保护暂不可用"
+        state.confirmationFailure != null) -> fcmProtectionIssueTitle(state)
     !state.configured -> "尚未开启"
     state.maintenance == FcmMaintenanceState.ACTIVE -> "已开启"
     state.maintenance == FcmMaintenanceState.WAITING_HOST || state.maintenance == FcmMaintenanceState.STOP_PENDING -> "等待启动"
@@ -41,9 +41,19 @@ internal fun fcmProtectionHeadline(state: FcmProtectionUiState) = when {
     if (guidance.isNotEmpty()) Text(guidance, style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
+internal fun fcmProtectionIssueTitle(state: FcmProtectionUiState): String = when {
+    state.storageBlocked || state.issue == FcmProtectionIssue.STORAGE -> "无法读取保护记录"
+    state.issue == FcmProtectionIssue.GOOGLE_IDENTITY -> "等待核验 Google Play 服务"
+    state.issue == FcmProtectionIssue.MAINTENANCE_PENDING -> "等待核对上次心跳"
+    state.issue == FcmProtectionIssue.MAINTENANCE_BLOCKED -> "心跳维护已暂停"
+    state.issue == FcmProtectionIssue.SETUP_INCOMPLETE -> "FCM 授权尚未完成"
+    state.confirmationFailure != null -> "FCM 核验未通过"
+    else -> "FCM 授权待核验"
+}
+
 internal fun fcmProtectionGuidance(state: FcmProtectionUiState): String = when {
-    state.storageBlocked -> "记录暂不可用，保护已暂停。"
-    state.configured && (state.requiresConfirmation || state.confirmationFailure != null) -> "FCM 保护暂不可用。"
+    state.storageBlocked -> FcmProtectionIssue.STORAGE.detail
+    state.issue != null -> state.issue.detail
     state.confirmationFailure != null -> when (state.confirmationFailure) {
         FcmProtectionConfirmationFailure.HOST_UNAVAILABLE -> "请开启自动保护，并启动 Shizuku。"
         FcmProtectionConfirmationFailure.BUSY,
@@ -54,6 +64,8 @@ internal fun fcmProtectionGuidance(state: FcmProtectionUiState): String = when {
         FcmProtectionConfirmationFailure.NETWORK_UNAVAILABLE -> "请检查网络后重试。"
         FcmProtectionConfirmationFailure.HOST_CHANGED -> "开启未完成，请重试。"
     }
+    state.configured && (state.requiresConfirmation || state.maintenance == FcmMaintenanceState.RECONFIRM) ->
+        "正在核验 FCM 授权。"
     state.maintenance == FcmMaintenanceState.WAITING_HOST -> "请开启自动保护，并启动 Shizuku。"
     else -> ""
 }
@@ -61,6 +73,7 @@ internal fun fcmProtectionGuidance(state: FcmProtectionUiState): String = when {
     AlertDialog(onDismissRequest = onDismiss, title = { Text("开启 FCM 推送保护？") },
         text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("自动恢复已选应用的后台唤醒，并维护 FCM 连接。")
+            Text("若持续断开，Guardian 会自动间隔重连。")
             Text("请保持 Shizuku 已启动并授权。")
             Text("保存运行记录，不读取消息内容。")
         } },

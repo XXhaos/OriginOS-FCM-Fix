@@ -24,7 +24,7 @@ import io.github.originosfcmguardian.fcmrecovery.FcmRecoveryUiState
             modifier = Modifier.semantics { contentDescription = "FCM 恢复开关" })
     }
     Text(state.detail, style = MaterialTheme.typography.bodySmall)
-    Text("关闭总开关或 Shizuku 不可用时暂停。手机重启需重新确认；GMS 更新后需重新核验适配。",
+    Text("关闭总开关或 Shizuku 不可用时暂停。服务恢复后自动核验。",
         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     if (state.requiresConfirmation && hostReady && !state.busy)
         TextButton(onClick = onEnable) { Text("重新确认恢复授权") }
@@ -32,7 +32,7 @@ import io.github.originosfcmguardian.fcmrecovery.FcmRecoveryUiState
 
 @Composable internal fun FcmRecoveryConfirmation(onConfirm: () -> Unit, onDismiss: () -> Unit) {
     AlertDialog(onDismissRequest = onDismiss, title = { Text("开启 FCM 恢复？") },
-        text = { Text("允许 Guardian 在实际自动保护和外置 Shizuku 就绪、身份一致且有可用网络时，对完整确认服务缺失发送一次公开空请求；对已适配版本完整确认服务断开且无连接时发送一次重连心跳。缺失与断开分别只尝试一次，异常、超时或重启应用都不重发；只有随后完整观察到连接才能重新准备。保存少量无消息内容的事件用于后续排查。请求被系统接受或随后观察到连接不代表已证明修复或通知送达。重启手机需重新确认；Guardian 不会启动 Shizuku。") },
+        text = { Text("允许 Guardian 在保护和 Shizuku 就绪、身份一致且网络可用时尝试恢复 FCM。服务缺失时尝试一次，明确持续断开时按间隔有限重试。结果不明时不重复发送。仅保存不含消息内容的状态摘要，连接恢复不保证通知送达。") },
         confirmButton = { TextButton(onClick = onConfirm) { Text("确认开启恢复") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } })
 }

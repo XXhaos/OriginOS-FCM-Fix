@@ -22,7 +22,7 @@ import io.github.originosfcmguardian.gmsheartbeat.currentEpochUnknown
  * Never fabricates consent, alters selected targets or replays a prior command.
  */
 internal object DaemonQuiescentHeartbeatSettlement {
-    fun needsSettlement(snapshot: DaemonProtectionRootSnapshot): Boolean = runCatching {
+    fun needsSettlement(snapshot: DaemonProtectionRootSnapshot, liveSession: Boolean = false): Boolean = runCatching {
         if (snapshot.control.mode !in setOf(DaemonControlMode.ACTIVE, DaemonControlMode.OFF) ||
             snapshot.halt != null || snapshot.authorityDigest() != snapshot.control.authorityDigest ||
             snapshot.bytes(DaemonDomainRole.AUTHORITY_INITIALIZED)?.contentEquals(byteArrayOf(1)) != true ||
@@ -33,7 +33,8 @@ internal object DaemonQuiescentHeartbeatSettlement {
         if (authority.storageBlocked) return false
         val episodes = snapshot.bytes(DaemonDomainRole.FCM_EPISODES)?.let(FcmRecoveryEpisodeCodec::decode)
         val episodesDirty = episodes?.episodes?.any {
-            it.outcome == FcmRecoveryEpisodeOutcome.OBSERVING || it.requestPending
+            it.requestPending || it.outcome == FcmRecoveryEpisodeOutcome.OBSERVING &&
+                (!liveSession || snapshot.control.mode != DaemonControlMode.ACTIVE)
         } == true
         val parent = snapshot.bytes(DaemonDomainRole.FCM_PROTECTION)?.let(FcmProtectionCodec::decode) ?: FcmProtectionConsent()
         val recovery = snapshot.bytes(DaemonDomainRole.FCM_RECOVERY)?.let(FcmRecoveryStoreCodec::decode)

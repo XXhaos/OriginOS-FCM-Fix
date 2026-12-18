@@ -113,7 +113,7 @@ class DaemonProtectionHostTest {
             override fun disconnectedNetwork() = true
             override fun previousHeartbeatOwnerGone(value: HeartbeatSnapshot, cancelled: () -> Boolean) = oldAppGone && !cancelled()
             override fun recover(id: Long, uid: Int, binding: String, authorize: () -> Boolean,
-                cancelled: () -> Boolean, operation: FcmRecoveryOperation, fence: PrivilegedExecutionFence): FcmRecoveryResult {
+                cancelled: () -> Boolean, operation: FcmRecoveryOperation, fence: PrivilegedExecutionFence, retry: Boolean): FcmRecoveryResult {
                 this@Fixture.fence = fence
                 assertTrue(authorize()); assertTrue(fence.prepare())
                 assertNotNull(fence.start { writes++; child })

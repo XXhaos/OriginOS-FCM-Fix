@@ -103,19 +103,36 @@ internal object DaemonHeartbeatDerivation {
         return value.masterEnabledAtMillis ?: value.consents().minOfOrNull { it.consentedAtMillis }
     }
 
-    /** Same-epoch boot continuation only. No consent, consumption, pending state or native grant is reset. */
+    /** A package update can happen before the first connected sample has created a heartbeat
+     * child. Only an existing, unused, exact-baseline grant follows the verified Google package.
+     * Never manufacture a permit or replace its historical caller, generation or consent epoch. */
+    private fun unusedPermit(before: DaemonProtectionRootSnapshot, parent: FcmProtectionConsent):
+        DaemonHeartbeatDerivationPermit? {
+        val permit = before.bytes(DaemonDomainRole.HEARTBEAT_DERIVATION)
+            ?.let(DaemonHeartbeatDerivationPermitCodec::decode) ?: return null
+        return permit.takeIf { !it.used && it.record == before.control && it.epoch == parent.epoch &&
+            it.heartbeatBinding == parent.installationBinding && it.recoveryBinding == parent.recoveryBinding &&
+            it.baselineDigest == baselineDigest(before) && eligibleBaseline(before, it.epoch) &&
+            before.bytes(DaemonDomainRole.HEARTBEAT_DAEMON_OWNER) == null }
+    }
+
+    /** Same-epoch continuation only. No consent, consumption, pending state or native grant is reset. */
     fun rebindBundledRecovery(before: DaemonProtectionRootSnapshot, expected: DaemonControlRecord,
         sample: GmsConnectionObservation.Sample, bootId: String, observedAtElapsed: Long,
         nowElapsed: Long, maximumAgeMillis: Long): DaemonProtectionRootSnapshot? {
         if (!freshContinuation(before, expected, sample, bootId, observedAtElapsed, nowElapsed, maximumAgeMillis)) return null
         val parent = parent(before) ?: return null
-        if (parent.installationBinding != gmsHeartbeatBindingDigest(sample)) return null
+        val installation = gmsHeartbeatBindingDigest(sample)
+        val permit = if (parent.installationBinding != installation) unusedPermit(before, parent) ?: return null else null
         val recovery = before.bytes(DaemonDomainRole.FCM_RECOVERY)?.let(FcmRecoveryStoreCodec::decode) ?: return null
         if (recovery.binding != parent.recoveryBinding) return null
         val nextBinding = FcmRecoveryPolicy.binding(sample)
-        if (nextBinding == parent.recoveryBinding) return before
+        if (nextBinding == parent.recoveryBinding && permit == null) return before
         val roles = before.domains().toMutableMap()
-        roles[DaemonDomainRole.FCM_PROTECTION] = FcmProtectionCodec.encode(parent.copy(recoveryBinding = nextBinding))
+        if (permit != null) roles[DaemonDomainRole.HEARTBEAT_DERIVATION] =
+            DaemonHeartbeatDerivationPermitCodec.encode(permit.copy(heartbeatBinding = installation, recoveryBinding = nextBinding))
+        roles[DaemonDomainRole.FCM_PROTECTION] = FcmProtectionCodec.encode(parent.copy(
+            installationBinding = installation, recoveryBinding = nextBinding))
         roles[DaemonDomainRole.FCM_RECOVERY] = FcmRecoveryStoreCodec.encode(recovery.copy(binding = nextBinding))
         return DaemonProtectionRootSnapshot(before.control, roles, before.receipts, before.halt,
             Math.addExact(before.dataRevision, 1))

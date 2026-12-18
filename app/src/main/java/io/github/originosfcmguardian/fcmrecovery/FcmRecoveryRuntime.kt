@@ -20,7 +20,11 @@ import java.util.concurrent.atomic.AtomicLong
 /** A consumed slot with no exact known result remains pending, including ring-evicted evidence. */
 internal fun unsettledFcmDaemonMigrationWork(saved: FcmRecoverySnapshot): Boolean =
     FcmRecoveryOperation.entries.any { operation ->
-        if (!saved.consumed(operation)) false else {
+        if (!saved.consumed(operation)) false
+        else if (operation == FcmRecoveryOperation.PRESENT_DISCONNECTED_MCS && saved.reconnect != null) {
+            val window = saved.reconnect
+            !window.matches(saved) || window.attempts.last().status.let { it == null || it == FcmRecoveryStatus.UNKNOWN }
+        } else {
             val at = if (operation == FcmRecoveryOperation.SERVICE_ABSENT_SEND) saved.consumedAt else saved.mcsConsumedAt
             val elapsed = if (operation == FcmRecoveryOperation.SERVICE_ABSENT_SEND) saved.consumedElapsed else saved.mcsConsumedElapsed
             val last = saved.events.lastOrNull {
@@ -103,6 +107,7 @@ object FcmRecoveryRuntime {
     private fun publish(value: FcmRecoverySnapshot, detail: String = mutable.value.detail,
         confirmation: Boolean = false) {
         mutable.update { it.copy(configured = value.configured, events = value.events,
+            reconnectAttempts = value.reconnect?.attempts.orEmpty(), reconnectedAtMillis = value.reconnect?.connectedAtMillis,
             detail = detail, requiresConfirmation = confirmation, storageBlocked = false) }
     }
     /** Optional evidence only: never call blocked(), alter authority or acquire new privileged data. */
@@ -160,13 +165,15 @@ object FcmRecoveryRuntime {
         val storage = store ?: return
         runCatching { storage.append(value) }.onSuccess { publish(it) }.onFailure { blocked() }
     }
-    private fun network(): Boolean = runCatching {
-        val cm = app?.getSystemService(ConnectivityManager::class.java) ?: return false
-        val active = cm.activeNetwork ?: return false
-        val capabilities = cm.getNetworkCapabilities(active) ?: return false
-        capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-    }.getOrDefault(false)
+    private fun activeCapabilities(): NetworkCapabilities? = runCatching {
+        val cm = app?.getSystemService(ConnectivityManager::class.java) ?: return null
+        val active = cm.activeNetwork ?: return null
+        cm.getNetworkCapabilities(active)?.takeIf {
+            it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                it.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        }
+    }.getOrNull()
+    private fun network() = activeCapabilities() != null
     private fun shell(): Boolean = runCatching { Shizuku.pingBinder() && Shizuku.getUid() == 2000 &&
         Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED }.getOrDefault(false)
     private fun mcsNetwork(): Boolean = runCatching {
@@ -260,7 +267,7 @@ object FcmRecoveryRuntime {
                     configurationCommitted(saved)
                 }
                 record(event(FcmRecoveryEventAction.CONSENT_ON, sample, true))
-                publish(storage.read(), "恢复已开启；完整确认服务缺失或已适配版本断开且无连接时，各尝试一次。手机重启或 GMS 更新后需重新确认。")
+                publish(storage.read(), "恢复已开启。服务缺失时尝试一次，确认持续断开时有限重试。")
                 true
             } finally { remote.retireObservationSession() }
         } } catch (_: Throwable) { blocked(); false }
@@ -322,16 +329,20 @@ object FcmRecoveryRuntime {
                     override fun admitted(sample: GmsConnectionObservation.Sample) = bundledAdmission(sample)
                     override fun usableNetwork() = network()
                     override fun disconnectedNetwork() = mcsNetwork()
+                    override fun networkCategory(): FcmNetwork {
+                        val caps = activeCapabilities() ?: return FcmNetwork.UNAVAILABLE
+                        return runCatching {
+                            fcmNetworkCategory(caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN),
+                                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR),
+                                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI))
+                        }.getOrDefault(FcmNetwork.UNKNOWN)
+                    }
                     override suspend fun read() = remote.readGmsConnection()
-                    override suspend fun request(binding: String, authorizeDispatch: () -> Boolean): FcmRecoveryResult =
-                        remote.requestFcmRecovery(binding, object : IFcmRecoveryAuthority.Stub() {
-                            override fun authorizeDispatch() = authorizeDispatch.invoke()
-                        })
-                    override suspend fun request(operation: FcmRecoveryOperation, binding: String,
+                    override suspend fun request(operation: FcmRecoveryOperation, binding: String, retry: Boolean,
                         authorizeDispatch: () -> Boolean): FcmRecoveryResult =
                         remote.requestFcmRecovery(binding, object : IFcmRecoveryAuthority.Stub() {
                             override fun authorizeDispatch() = authorizeDispatch.invoke()
-                        }, operation)
+                        }, operation, retry)
                     override fun operationRecord(action: FcmRecoveryEventAction, operation: FcmRecoveryOperation,
                         sample: GmsConnectionObservation.Sample, authorized: Boolean, result: FcmRecoveryResult?) {
                         this@FcmRecoveryRuntime.record(event(action, sample, authorized, result).copy(operation = operation))
@@ -357,12 +368,16 @@ object FcmRecoveryRuntime {
                     override fun bindingChanged(sample: GmsConnectionObservation.Sample, saved: FcmRecoverySnapshot) {
                         publish(saved, if (sample.signerSha256 != FcmRecoveryPolicy.SIGNER)
                             "当前 GMS 签名未通过核验，恢复已暂停。"
-                            else "手机已重启或 Google Play 服务已更新；请重新确认恢复授权。",
+                            else "开机状态或 Google Play 服务已变化，正在核验已有授权。",
                             sample.signerSha256 == FcmRecoveryPolicy.SIGNER)
                     }
                     override fun finished(saved: FcmRecoverySnapshot, result: FcmRecoveryResult, connected: Boolean) {
-                        publish(saved, if (connected) "请求结果：${result.status}；随后观察到连接，不代表通知送达或已证明修复。"
-                            else "请求结果：${result.status}；本次${if (result.operation == FcmRecoveryOperation.PRESENT_DISCONNECTED_MCS) "断开" else "缺失"}尝试已消耗，不重发；等待完整连接观察。")
+                        publish(saved, when {
+                            connected -> "随后观察到 FCM 已连接，通知送达情况请在应用中确认。"
+                            result.status == FcmRecoveryStatus.UNKNOWN -> "上次请求结果不明，已暂停重试。"
+                            result.operation == FcmRecoveryOperation.PRESENT_DISCONNECTED_MCS -> "仍在观察连接，持续断开时按间隔有限重试。"
+                            else -> "已处理本次服务缺失，等待连接恢复。"
+                        })
                     }
                 }).run()
             } finally { authorityLive?.set(false); remote.retireObservationSession(); executor = null }

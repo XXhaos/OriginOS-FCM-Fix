@@ -166,7 +166,7 @@ internal class DaemonProtectionRoot(private val storage: DaemonProtectionRootSto
             next.first
         }
     }
-    /** Kernel-only narrow boot-binding CAS; ordinary domain mutations cannot change these fields. */
+    /** Kernel-only binding CAS for boot changes or an unused, exact-baseline permit; ordinary domain mutations cannot change these fields. */
     fun rebindBundledRecovery(expected: DaemonControlRecord, expectedDataRevision: Long,
         sample: io.github.originosfcmguardian.core.gms.GmsConnectionObservation.Sample, bootId: String,
         observedAtElapsed: Long, nowElapsed: Long, maximumAgeMillis: Long): Boolean = synchronized(monitor) {

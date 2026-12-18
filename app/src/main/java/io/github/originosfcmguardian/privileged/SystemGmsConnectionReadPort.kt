@@ -76,8 +76,9 @@ internal class SystemGmsConnectionReadPort : GmsConnectionReadPort {
         if (interrupted() || Thread.currentThread().isInterrupted) return GcmServiceParser.unknown(SourceCompleteness.CANCELLED)
         // The verified shell UID is inherited by this fixed child; this is not an in-process Binder dump.
         return try {
-            val process = ProcessBuilder("/system/bin/dumpsys", "-t", "2", "activity", "service", GcmServiceParser.COMPONENT).start()
-            GcmServiceProcessReader.read(process, interrupted)
+            GcmServiceProcessReader.readFresh(interrupted) {
+                ProcessBuilder("/system/bin/dumpsys", "-t", "2", "activity", "service", GcmServiceParser.COMPONENT).start()
+            }
         } catch (_: SecurityException) { GcmServiceParser.unknown(SourceCompleteness.DENIED) }
         catch (_: java.io.IOException) { GcmServiceSource.unavailable() }
     }

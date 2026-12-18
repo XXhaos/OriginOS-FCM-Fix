@@ -368,6 +368,7 @@ fun encodeCombinedDiagnosticReport(report: CombinedDiagnosticReport): ByteArray 
         field("requiresConfirmation", report.fcmProtection.requiresConfirmation)
         field("maintenance", report.fcmProtection.maintenance.name)
         field("confirmationFailure", report.fcmProtection.confirmationFailure?.name)
+        field("issue", report.fcmProtection.issue?.name)
         field("recoveryReady", report.fcmProtection.recoveryReady)
         append("\"initialReadFailure\":")
         report.fcmProtection.initialReadFailure?.let { failure ->
@@ -415,6 +416,20 @@ fun encodeCombinedDiagnosticReport(report: CombinedDiagnosticReport): ByteArray 
         field("configured", report.fcmRecoveryTrial.configured)
         field("storageBlocked", report.fcmRecoveryTrial.storageBlocked)
         field("requiresConfirmation", report.fcmRecoveryTrial.requiresConfirmation)
+        field("reconnectedAtEpochMillis", report.fcmRecoveryTrial.reconnectedAtMillis)
+        append("\"reconnectAttempts\":[")
+        report.fcmRecoveryTrial.reconnectAttempts.takeLast(5).forEachIndexed { index, attempt ->
+            if (index > 0) append(',')
+            append('{')
+            field("atEpochMillis", attempt.atMillis)
+            field("elapsedMillis", attempt.elapsedMillis)
+            field("trigger", attempt.trigger.name)
+            field("shellNetwork", attempt.network.name)
+            field("requestStatus", attempt.status?.name ?: "NO_RECEIPT")
+            field("requestReason", attempt.reason?.name, comma = false)
+            append('}')
+        }
+        append("],")
         field("powerReferenceScope", "WHOLE_PHONE_BATTERY_AND_GUARDIAN_MAIN_PROCESS_CPU_REFERENCE_ONLY")
         field("powerReferenceLimitations", "Battery is whole-phone correlation, not Guardian-attributed mAh or energy. CPU excludes Shizuku/shell/GMS/radio; compare only identical processInstanceId with continuous nondecreasing process age and CPU.")
         append("\"events\":[")
@@ -434,6 +449,8 @@ fun encodeCombinedDiagnosticReport(report: CombinedDiagnosticReport): ByteArray 
             field("requestReason", event.reason?.name)
             event.operation?.let { field("requestOperation", it.name) }
             field("observationUnknownReason", event.observationUnknownReason?.name)
+            field("shellNetwork", event.network.name)
+            field("reconnectBlock", event.reconnectBlock?.name)
             append("\"powerReference\":")
             event.power?.let { p ->
                 append('{')

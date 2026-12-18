@@ -53,10 +53,11 @@ internal interface DaemonFcmShellPort : AutoCloseable {
     fun read(id: Long, cancelled: () -> Boolean): GmsConnectionObservation
     fun usableNetwork(): Boolean
     fun disconnectedNetwork(): Boolean
+    fun network(): FcmNetwork = if (usableNetwork()) FcmNetwork.UNKNOWN else FcmNetwork.UNAVAILABLE
     /** Old app endpoint closure proof only; ordinary app absence is never revocation. */
     fun previousHeartbeatOwnerGone(value: HeartbeatSnapshot, cancelled: () -> Boolean): Boolean
     fun recover(id: Long, uid: Int, binding: String, authorize: () -> Boolean, cancelled: () -> Boolean,
-        operation: FcmRecoveryOperation, fence: PrivilegedExecutionFence): FcmRecoveryResult
+        operation: FcmRecoveryOperation, fence: PrivilegedExecutionFence, retry: Boolean): FcmRecoveryResult
     fun arm(id: Long, uid: Int, generation: Long, binding: String, lifetime: GmsHeartbeatLifetime,
         cancelled: () -> Boolean): GmsAutoArmResult
     fun heartbeat(id: Long, uid: Int, session: GmsAutoSession, attempt: String,
@@ -75,7 +76,8 @@ internal class SystemDaemonFcmShellPort : DaemonFcmShellPort {
     private val recovery = FcmRecoveryRunner()
     private val heartbeat = GmsHeartbeatRunner()
     override fun read(id: Long, cancelled: () -> Boolean) = reads.read(id, cancelled)
-    override fun usableNetwork() = daemonFcmNetworkUsable()
+    override fun usableNetwork() = network() != FcmNetwork.UNAVAILABLE
+    override fun network() = daemonFcmNetwork()
     override fun disconnectedNetwork() = SystemGmsConnectionReadPort().usableInternet()
     override fun previousHeartbeatOwnerGone(value: HeartbeatSnapshot, cancelled: () -> Boolean): Boolean {
         val old = value.callerIdentity ?: return false
@@ -93,8 +95,8 @@ internal class SystemDaemonFcmShellPort : DaemonFcmShellPort {
             port.packagesForUid(old.uid) == listOf("io.github.originosfcmguardian")
     }
     override fun recover(id: Long, uid: Int, binding: String, authorize: () -> Boolean, cancelled: () -> Boolean,
-        operation: FcmRecoveryOperation, fence: PrivilegedExecutionFence) =
-        recovery.requestGuarded(id, uid, binding, authorize, cancelled, operation, fence)
+        operation: FcmRecoveryOperation, fence: PrivilegedExecutionFence, retry: Boolean) =
+        recovery.requestGuarded(id, uid, binding, authorize, cancelled, operation, fence, retry)
     override fun arm(id: Long, uid: Int, generation: Long, binding: String, lifetime: GmsHeartbeatLifetime,
         cancelled: () -> Boolean) = heartbeat.armAutomatic(id, uid, generation, binding, lifetime, cancelled)
     override fun heartbeat(id: Long, uid: Int, session: GmsAutoSession, attempt: String,
@@ -107,18 +109,27 @@ internal class SystemDaemonFcmShellPort : DaemonFcmShellPort {
 }
 
 /** Same INTERNET+VALIDATED check as the app owner; MCS keeps its stronger VPN/suspension gate. */
-private fun daemonFcmNetworkUsable(): Boolean = runCatching {
+private fun daemonFcmNetwork(): FcmNetwork = runCatching {
     val binderType = Class.forName("android.os.IBinder")
     val networkType = Class.forName("android.net.Network")
     val capabilitiesType = Class.forName("android.net.NetworkCapabilities")
     val binder = Class.forName("android.os.ServiceManager").getMethod("getService", String::class.java).invoke(null, "connectivity")
     val api = Class.forName("android.net.IConnectivityManager")
     val remote = Class.forName("android.net.IConnectivityManager\$Stub").getMethod("asInterface", binderType).invoke(null, binder)
-    val active = api.getMethod("getActiveNetwork").invoke(remote) ?: return false
-    val capabilities = invokeShellNetworkCapabilities(api, checkNotNull(remote), networkType, active) ?: return false
+    val active = api.getMethod("getActiveNetwork").invoke(remote) ?: return FcmNetwork.UNAVAILABLE
+    val capabilities = invokeShellNetworkCapabilities(api, checkNotNull(remote), networkType, active)
+        ?: return FcmNetwork.UNAVAILABLE
     val has = capabilitiesType.getMethod("hasCapability", Int::class.javaPrimitiveType)
-    has.invoke(capabilities, 12) == true && has.invoke(capabilities, 16) == true
-}.getOrDefault(false)
+    if (has.invoke(capabilities, 12) != true || has.invoke(capabilities, 16) != true) return FcmNetwork.UNAVAILABLE
+    // Optional labels must never turn a successful capability check into a network veto.
+    runCatching {
+        val transport = capabilitiesType.getMethod("hasTransport", Int::class.javaPrimitiveType)
+        val vpn = transport.invoke(capabilities, 4) == true
+        val cell = transport.invoke(capabilities, 0) == true
+        val wifi = transport.invoke(capabilities, 1) == true
+        fcmNetworkCategory(vpn, cell, wifi)
+    }.getOrDefault(FcmNetwork.UNKNOWN)
+}.getOrDefault(FcmNetwork.UNAVAILABLE)
 
 internal enum class DaemonFcmCycleStatus { CHECKED, BUSY, THROTTLED, PENDING, UNAVAILABLE }
 internal data class DaemonFcmCycle(val status: DaemonFcmCycleStatus,
@@ -265,6 +276,7 @@ internal class DaemonFcmProtection(
         retainedObservation.updateAndGet { RetainedObservation(it.value.copy(recoveryReadiness = null), it.epoch + 1) }
     }
     private var lastObservationKey: String? = null
+    private var readFailed = false
     private var live: AtomicBoolean? = null
     private class Flight(val fence: DaemonProcessExecutionFence, var bookkeepingDone: Boolean = false)
     private val flights = mutableListOf<Flight>() // Only poll owns mutation; isQuiescent observes under this lock.
@@ -273,6 +285,8 @@ internal class DaemonFcmProtection(
     private var sessionRecord: DaemonControlRecord? = null
     private var deadline: HeartbeatDeadline? = null
     private var closedEndpoint: HeartbeatSnapshot? = null
+    private var nextArmCheck = 0L
+    private var armBackoff = 60_000L
     private fun lifetime(pinned: DaemonControlRecord) = object : GmsHeartbeatLifetime {
         // Native launch calls this under its monitor; the final execution fence supplies disk/lease checks.
         override fun alive() = !closed.get() && !failed && owner.isDispatchReady() && owner.snapshot() == pinned
@@ -303,6 +317,7 @@ internal class DaemonFcmProtection(
     }
 
     private suspend fun cycle(): DaemonFcmCycle {
+        readFailed = false
         val diagnosticEpoch = retainedObservation.get().epoch
         if (!initialized) { episodes.initialize(); initialized = true }
         val pinned = owner.snapshot() ?: run { invalidateDiagnosticReadiness(); return result(DaemonFcmCycleStatus.UNAVAILABLE) }
@@ -318,7 +333,12 @@ internal class DaemonFcmProtection(
             override fun wallMillis() = wall()
             override fun elapsedMillis() = elapsed()
             override fun current() = memoryOwnerCurrent(pinned)
-            override fun authorized() = this@DaemonFcmProtection.authorized(pinned) && shell.usableNetwork()
+            private var checkedNetwork = FcmNetwork.UNKNOWN
+            override fun authorized(): Boolean {
+                if (!this@DaemonFcmProtection.authorized(pinned)) return false
+                checkedNetwork = shell.network()
+                return checkedNetwork != FcmNetwork.UNAVAILABLE
+            }
             override fun admitted(sample: GmsConnectionObservation.Sample): Boolean {
                 if (parent.read().admits(sample, true)) return true
                 if (!shell.isQuiescent() || synchronized(flights) { flights.isNotEmpty() } || !authorized(pinned)) return false
@@ -326,10 +346,12 @@ internal class DaemonFcmProtection(
             }
             override fun usableNetwork() = shell.usableNetwork()
             override fun disconnectedNetwork() = shell.disconnectedNetwork()
-            override suspend fun read() = shell.read(nextId()) { !memoryOwnerCurrent(pinned) }
+            override fun networkCategory() = checkedNetwork
+            override suspend fun read() = readConnection(pinned)
             override fun retainLive(value: AtomicBoolean) { live = value }
-            override fun observed(value: GmsConnectionObservation, authorized: Boolean) {
-                observation = value
+            override fun observed(observation: GmsConnectionObservation, authorized: Boolean) {
+                val value = observation
+                this@DaemonFcmProtection.observation = value
                 val sample = value as? GmsConnectionObservation.Sample
                 val evidence = sample?.let { DaemonRecoveryReadinessEvidence(pinned, it.requestId,
                     it.elapsedRealtimeMillis, elapsed(), authorized) }
@@ -341,9 +363,7 @@ internal class DaemonFcmProtection(
                     sample != null && FcmRecoveryPolicy.qualified(sample, elapsed()),
                     sample != null && FcmRecoveryPolicy.connected(sample, elapsed()))
             }
-            override suspend fun request(binding: String, authorizeDispatch: () -> Boolean) =
-                request(FcmRecoveryOperation.SERVICE_ABSENT_SEND, binding, authorizeDispatch)
-            override suspend fun request(operation: FcmRecoveryOperation, binding: String,
+            override suspend fun request(operation: FcmRecoveryOperation, binding: String, retry: Boolean,
                 authorizeDispatch: () -> Boolean): FcmRecoveryResult {
                 val ticket = owner.admit("fcm:${operation.name}:$binding")
                     ?: return FcmRecoveryResult(nextId(), FcmRecoveryStatus.NOT_SENT, FcmRecoveryReason.BUSY, operation)
@@ -356,21 +376,26 @@ internal class DaemonFcmProtection(
                         (operation != FcmRecoveryOperation.PRESENT_DISCONNECTED_MCS || shell.disconnectedNetwork())
                 }.use {
                     return shell.recover(nextId(), guardian.identity.uid, binding, authorizeDispatch,
-                        { !memoryOwnerCurrent(pinned) }, operation, flight.fence)
+                        { !memoryOwnerCurrent(pinned) }, operation, flight.fence, retry)
                 }
+            }
+            override fun observationRecord(sample: GmsConnectionObservation.Sample?, authorized: Boolean,
+                unknown: GmsUnknown?, network: FcmNetwork, block: FcmReconnectResult?) {
+                val key = "${sample?.gcmService?.state}|${sample?.gcmService?.completeness}|${sample?.observation}|$authorized|$unknown|$network|$block"
+                if (key == lastObservationKey) return
+                lastObservationKey = key
+                val observation = event(FcmRecoveryEventAction.OBSERVATION, sample, authorized, unknown = unknown)
+                recovery.append(observation.copy(network = network, reconnectBlock = block,
+                    eligibility = if (block == FcmReconnectResult.NETWORK_UNAVAILABLE)
+                        FcmRecoveryEligibility.NETWORK_UNAVAILABLE else observation.eligibility))
             }
             override fun record(action: FcmRecoveryEventAction, sample: GmsConnectionObservation.Sample?,
                 authorized: Boolean, result: FcmRecoveryResult?, unknown: GmsUnknown?) {
-                if (action == FcmRecoveryEventAction.OBSERVATION) {
-                    val key = "${sample?.gcmService?.state}|${sample?.gcmService?.completeness}|${sample?.observation}|$authorized|$unknown"
-                    if (key == lastObservationKey) return
-                    lastObservationKey = key
-                }
-                recovery.append(event(action, sample, authorized, result, unknown))
+                recovery.append(event(action, sample, authorized, result, unknown).copy(network = checkedNetwork))
             }
             override fun operationRecord(action: FcmRecoveryEventAction, operation: FcmRecoveryOperation,
                 sample: GmsConnectionObservation.Sample, authorized: Boolean, result: FcmRecoveryResult?) {
-                recovery.append(event(action, sample, authorized, result).copy(operation = operation))
+                recovery.append(event(action, sample, authorized, result).copy(operation = operation, network = checkedNetwork))
             }
             override fun requestStarted(event: FcmRecoveryEvent, correlation: String) {
                 invalidateDiagnosticReadiness()
@@ -389,9 +414,40 @@ internal class DaemonFcmProtection(
         if (synchronized(flights) { flights.isNotEmpty() }) {
             invalidateDiagnosticReadiness(); return result(DaemonFcmCycleStatus.PENDING)
         }
-        val pulse = heartbeatCycle(pinned)
-        return DaemonFcmCycle(if (synchronized(flights) { flights.isNotEmpty() })
-            DaemonFcmCycleStatus.PENDING else DaemonFcmCycleStatus.CHECKED, observation, pulse)
+        val pulse = if (readFailed) null else heartbeatCycle(pinned)
+        val status = when {
+            synchronized(flights) { flights.isNotEmpty() } -> DaemonFcmCycleStatus.PENDING
+            readFailed -> DaemonFcmCycleStatus.UNAVAILABLE
+            else -> DaemonFcmCycleStatus.CHECKED
+        }
+        return DaemonFcmCycle(status, observation, pulse)
+    }
+
+    // A read-only Binder failure is a missing sample. It must not poison the engine for
+    // the rest of this daemon's lifetime. Storage and dispatch exceptions remain fail-closed.
+    private fun readConnection(pinned: DaemonControlRecord): GmsConnectionObservation {
+        val id = nextId()
+        return try { shell.read(id) { !memoryOwnerCurrent(pinned) } }
+        catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+        catch (_: Exception) {
+            readFailed = true
+            GmsConnectionObservation.Unknown(id, GmsUnknown.BRIDGE_UNAVAILABLE)
+        }
+    }
+
+    /** Only for an exact outstanding arm that the local runner definitely did not acquire.
+     * A timeout, lost reply, unknown command or foreign generation never reaches this path. */
+    private fun unarmed(pinned: DaemonControlRecord, pending: HeartbeatSnapshot, operation: String) {
+        val sameOwner = owner.snapshot() == pinned
+        heartbeatTransaction {
+            if (pending.pendingArm != operation || heartbeat.read() != pending) return@heartbeatTransaction
+            val rejected = heartbeat.armRejected(pending.generation) ?: return@heartbeatTransaction
+            heartbeat.settleArm(rejected, operation)
+            val waiting = heartbeat.abortUnarmedResume(pending.generation) ?: return@heartbeatTransaction
+            if (sameOwner) persistProvenance(pinned, waiting)
+        }
+        nextArmCheck = Math.addExact(elapsed(), armBackoff)
+        armBackoff = (armBackoff * 2).coerceAtMost(900_000L)
     }
 
     private fun heartbeatCycle(pinned: DaemonControlRecord): GmsHeartbeatResult? {
@@ -436,6 +492,7 @@ internal class DaemonFcmProtection(
             saved = heartbeat.read() ?: return null
         }
         if (session == null) {
+            if (elapsed() < nextArmCheck) return null
             // A remote app endpoint is never replaced while its old process may still own it.
             val proof = handoff.closed(pinned, saved)
             val original = saved
@@ -456,7 +513,7 @@ internal class DaemonFcmProtection(
                 } ?: return null
             }
             if (saved.pause != HeartbeatPause.WAITING_HOST || saved.remoteSessionId != null) return null
-            val fresh = shell.read(nextId()) { !memoryOwnerCurrent(pinned) }
+            val fresh = readConnection(pinned)
             if (!authorized(pinned) || fresh !is GmsConnectionObservation.Sample ||
                 !parent.read().admits(fresh, false, epoch) || GmsHeartbeatPolicy.rejection(fresh, elapsed()) != null) return null
             if (handoffClosed && proof?.consume(pinned, original, originalDigest) != true) return null
@@ -466,11 +523,19 @@ internal class DaemonFcmProtection(
                 heartbeat.beginArm(prepared.generation, operation)
             } ?: return null
             closedEndpoint = null
-            if (!authorized(pinned) || !parent.read().admits(fresh, false, epoch)) return null
+            if (!authorized(pinned) || !parent.read().admits(fresh, false, epoch)) {
+                unarmed(pinned, pending, operation)
+                return null
+            }
             val armed = shell.arm(nextId(), guardian.identity.uid, pending.generation,
                 requireNotNull(pending.bindingDigest), lifetime(pinned)) { !memoryOwnerCurrent(pinned) }
             val acquired = armed.session
             if (acquired == null) {
+                if (armed.reason in setOf(GmsAutoArmReason.NOT_ELIGIBLE, GmsAutoArmReason.BUSY,
+                        GmsAutoArmReason.IDENTITY_CHANGED, GmsAutoArmReason.LIFETIME_ENDED)) {
+                    unarmed(pinned, pending, operation)
+                    return null
+                }
                 val uncertain = armed.reason in setOf(GmsAutoArmReason.TIMED_OUT, GmsAutoArmReason.BRIDGE_UNAVAILABLE,
                     GmsAutoArmReason.MALFORMED_RESPONSE)
                 heartbeatTransaction {
@@ -479,6 +544,8 @@ internal class DaemonFcmProtection(
                 }
                 return null
             }
+            nextArmCheck = 0L
+            armBackoff = 60_000L
             session = acquired; sessionRecord = pinned; sessionRevokeAcknowledged = false
             check(acquired.generation == pending.generation && acquired.bindingDigest == pending.bindingDigest)
             if (!authorized(pinned)) { revokeRetained(); return null }

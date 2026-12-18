@@ -26,4 +26,6 @@ interface IGuardianUserService {
     Bundle requestDisconnectedFcmRecovery(long requestId, String expectedBinding, IFcmRecoveryAuthority authority) = 12;
     // Original endpoint only. No bind, cancellation, consent or journal mutation.
     boolean isProtectionWorkQuiescent() = 13;
+    // Same fixed MCS operation with complete negative TCP and TCP6 checks on both fresh reads.
+    Bundle requestDisconnectedFcmRetry(long requestId, String expectedBinding, IFcmRecoveryAuthority authority) = 14;
 }

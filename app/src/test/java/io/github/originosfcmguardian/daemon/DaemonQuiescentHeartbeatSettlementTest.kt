@@ -107,7 +107,7 @@ class DaemonQuiescentHeartbeatSettlementTest {
             override fun disconnectedNetwork() = true
             override fun previousHeartbeatOwnerGone(value: HeartbeatSnapshot, cancelled: () -> Boolean) = true
             override fun recover(id: Long, uid: Int, binding: String, authorize: () -> Boolean, cancelled: () -> Boolean,
-                operation: FcmRecoveryOperation, fence: PrivilegedExecutionFence): FcmRecoveryResult = error("unused")
+                operation: FcmRecoveryOperation, fence: PrivilegedExecutionFence, retry: Boolean): FcmRecoveryResult = error("unused")
             override fun arm(id: Long, uid: Int, generation: Long, binding: String, lifetime: GmsHeartbeatLifetime,
                 cancelled: () -> Boolean): GmsAutoArmResult {
                 arms++

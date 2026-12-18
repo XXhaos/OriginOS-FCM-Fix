@@ -5,6 +5,9 @@ import io.github.originosfcmguardian.autostart.SelectedTargetUiState
 import io.github.originosfcmguardian.autostart.TargetAutostartStatus
 import io.github.originosfcmguardian.ui.HomeSourceLoadState
 import io.github.originosfcmguardian.ui.HomeUiState
+import io.github.originosfcmguardian.fcmrecovery.*
+import io.github.originosfcmguardian.core.gms.FcmRecoveryStatus
+import io.github.originosfcmguardian.core.gms.FcmRecoveryReason
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -14,6 +17,26 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CombinedDiagnosticReportTest {
+    @Test fun redactedRecoverySummaryDistinguishesAcceptedCommandsFromObservedConnections() {
+        val recovery = FcmRecoveryUiState(configured = true, events = listOf(
+            FcmRecoveryEvent(500, 300, FcmRecoveryEventAction.OBSERVATION,
+                network = FcmNetwork.CELLULAR, reconnectBlock = FcmReconnectResult.COOLDOWN)),
+            reconnectAttempts = listOf(
+                FcmReconnectAttempt(200, 100, FcmReconnectTrigger.AUTOMATIC, FcmNetwork.CELLULAR,
+                    FcmRecoveryStatus.REQUESTED, FcmRecoveryReason.COMMAND_ACCEPTED),
+                FcmReconnectAttempt(300, 200, FcmReconnectTrigger.NETWORK_CHANGED, FcmNetwork.VPN_WIFI)))
+        val report = buildCombinedDiagnosticReport(HomeUiState(fcmRecovery = recovery), environment(), 9000)
+        val json = encodeCombinedDiagnosticReport(report).toString(Charsets.UTF_8)
+        assertTrue(json.contains("\"reconnectedAtEpochMillis\":null"))
+        assertTrue(json.contains("\"trigger\":\"NETWORK_CHANGED\",\"shellNetwork\":\"VPN_WIFI\""))
+        assertTrue(json.contains("\"requestStatus\":\"NO_RECEIPT\""))
+        assertTrue(json.contains("\"requestReason\":\"COMMAND_ACCEPTED\""))
+        assertTrue(json.contains("\"reconnectBlock\":\"COOLDOWN\""))
+        assertFalse(json.contains("recoveryBinding"))
+        assertFalse(json.contains("consumedBoot"))
+        assertFalse(json.contains("networkHandle"))
+    }
+
     @Test fun initialConfirmationReadFailureIsExportedEvenBeforeRecoveryConsentOrEventsExist() {
         val failure = io.github.originosfcmguardian.fcmprotection.FcmInitialReadFailure(
             io.github.originosfcmguardian.privileged.GmsConnectionReadStage.BIND,

@@ -117,7 +117,7 @@ class ShizukuExecutor private constructor(
     }
 
     internal suspend fun requestFcmRecovery(expectedBinding: String, authority: IFcmRecoveryAuthority,
-        operation: io.github.originosfcmguardian.core.gms.FcmRecoveryOperation = io.github.originosfcmguardian.core.gms.FcmRecoveryOperation.SERVICE_ABSENT_SEND):
+        operation: io.github.originosfcmguardian.core.gms.FcmRecoveryOperation, retry: Boolean):
         io.github.originosfcmguardian.core.gms.FcmRecoveryResult {
         val id = nextRequestId()
         fun unknown() = io.github.originosfcmguardian.core.gms.FcmRecoveryResult(id,
@@ -140,6 +140,7 @@ class ShizukuExecutor private constructor(
                     else {
                         val result = if (operation == io.github.originosfcmguardian.core.gms.FcmRecoveryOperation.SERVICE_ABSENT_SEND)
                             bound.remote.requestFcmRecovery(id, expectedBinding, authority)
+                        else if (retry) bound.remote.requestDisconnectedFcmRetry(id, expectedBinding, authority)
                         else bound.remote.requestDisconnectedFcmRecovery(id, expectedBinding, authority)
                         io.github.originosfcmguardian.core.gms.FcmRecoveryCodec.decode(result.getString(
                             io.github.originosfcmguardian.core.gms.FcmRecoveryCodec.KEY), id, operation)

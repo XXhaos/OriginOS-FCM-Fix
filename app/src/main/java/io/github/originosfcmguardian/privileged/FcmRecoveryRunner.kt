@@ -27,7 +27,8 @@ internal class FcmRecoveryRunner(
         requestGuarded(requestId, callerUid, expected, authorize, cancelled, operation, null)
 
     fun requestGuarded(requestId: Long, callerUid: Int, expected: String, authorize: () -> Boolean,
-        cancelled: () -> Boolean, operation: FcmRecoveryOperation, execution: PrivilegedExecutionFence?): FcmRecoveryResult {
+        cancelled: () -> Boolean, operation: FcmRecoveryOperation, execution: PrivilegedExecutionFence?,
+        retry: Boolean = false): FcmRecoveryResult {
         val gate = FcmRecoveryDispatchGate()
         val settlement = activity.track(execution)
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(budgetMillis)
@@ -38,7 +39,9 @@ internal class FcmRecoveryRunner(
         val stateReason = if (operation == FcmRecoveryOperation.SERVICE_ABSENT_SEND) FcmRecoveryReason.NOT_ABSENT else FcmRecoveryReason.NOT_DISCONNECTED
         fun qualified(sample: GmsConnectionObservation.Sample, port: GmsConnectionReadPort) = when (operation) {
             FcmRecoveryOperation.SERVICE_ABSENT_SEND -> FcmRecoveryPolicy.absent(sample, port.elapsedRealtime())
-            FcmRecoveryOperation.PRESENT_DISCONNECTED_MCS -> FcmRecoveryPolicy.mcsRequestEligible(sample, port.elapsedRealtime()) && port.usableInternet()
+            FcmRecoveryOperation.PRESENT_DISCONNECTED_MCS ->
+                (if (retry) FcmRecoveryPolicy.disconnected(sample, port.elapsedRealtime())
+                else FcmRecoveryPolicy.mcsRequestEligible(sample, port.elapsedRealtime())) && port.usableInternet()
         }
         fun target(port: GmsConnectionReadPort) = if (operation == FcmRecoveryOperation.SERVICE_ABSENT_SEND)
             port.recoverySenderQualified() else port.disconnectedMcsAttemptAllowed()
@@ -110,12 +113,19 @@ internal class FcmRecoveryRunner(
         }
         return try {
             while (true) {
-                if (interrupted()) return result(if (System.nanoTime() >= deadline) FcmRecoveryReason.TIMED_OUT else FcmRecoveryReason.CANCELLED)
+                if (interrupted()) {
+                    // Close admission before reading entered(). A racing worker can no longer
+                    // dispatch after we have reported a definite pre-launch timeout.
+                    gate.cancel()
+                    return result(if (System.nanoTime() >= deadline) FcmRecoveryReason.TIMED_OUT else FcmRecoveryReason.CANCELLED)
+                }
                 try { return future.get(20, TimeUnit.MILLISECONDS) } catch (_: TimeoutException) { }
             }
             @Suppress("UNREACHABLE_CODE") result(FcmRecoveryReason.BRIDGE_UNAVAILABLE)
-        } catch (_: Throwable) { result(FcmRecoveryReason.BRIDGE_UNAVAILABLE) }
-        finally { gate.cancel(); settlement.abandonQueued(); future.cancel(true); cancellations.remove(requestId) }
+        } catch (_: Throwable) {
+            gate.cancel()
+            result(FcmRecoveryReason.BRIDGE_UNAVAILABLE)
+        } finally { gate.cancel(); settlement.abandonQueued(); future.cancel(true); cancellations.remove(requestId) }
     }
     fun close() { cancellations.values.forEach { it.cancel() }; worker.shutdownNow() }
 }

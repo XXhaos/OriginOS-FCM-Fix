@@ -15,11 +15,13 @@ internal interface FcmRecoveryCycleAccess {
     fun admitted(sample: GmsConnectionObservation.Sample): Boolean
     fun usableNetwork(): Boolean
     fun disconnectedNetwork(): Boolean = usableNetwork()
+    fun networkCategory(): FcmNetwork = if (usableNetwork()) FcmNetwork.UNKNOWN else FcmNetwork.UNAVAILABLE
+    fun observationRecord(sample: GmsConnectionObservation.Sample?, authorized: Boolean, unknown: GmsUnknown?,
+        network: FcmNetwork, block: FcmReconnectResult?) =
+        record(FcmRecoveryEventAction.OBSERVATION, sample, authorized, unknown = unknown)
     suspend fun read(): GmsConnectionObservation
-    suspend fun request(binding: String, authorizeDispatch: () -> Boolean): FcmRecoveryResult
-    suspend fun request(operation: FcmRecoveryOperation, binding: String, authorizeDispatch: () -> Boolean): FcmRecoveryResult =
-        if (operation == FcmRecoveryOperation.SERVICE_ABSENT_SEND) request(binding, authorizeDispatch)
-        else FcmRecoveryResult(1, FcmRecoveryStatus.NOT_SENT, FcmRecoveryReason.TARGET_UNQUALIFIED, operation)
+    suspend fun request(operation: FcmRecoveryOperation, binding: String, retry: Boolean,
+        authorizeDispatch: () -> Boolean): FcmRecoveryResult
     fun retainLive(value: AtomicBoolean)
     fun observed(observation: GmsConnectionObservation, authorized: Boolean)
     fun record(action: FcmRecoveryEventAction, sample: GmsConnectionObservation.Sample? = null,
@@ -34,29 +36,60 @@ internal interface FcmRecoveryCycleAccess {
 }
 
 internal class FcmRecoveryCycle(private val access: FcmRecoveryCycleAccess) {
-    suspend fun run() {
+    suspend fun run() { checkConnection() }
+
+    suspend fun checkConnection(): FcmReconnectResult {
         val observation = access.read()
-        if (!access.current()) return
+        if (!access.current()) return FcmReconnectResult.UNAVAILABLE
         val sample = observation as? GmsConnectionObservation.Sample
         val allowed = access.authorized()
         val admitted = sample != null && allowed && access.admitted(sample)
         optional { access.observed(observation, admitted) }
-        access.record(FcmRecoveryEventAction.OBSERVATION, sample, allowed,
-            unknown = (observation as? GmsConnectionObservation.Unknown)?.reason)
-        if (sample == null || !admitted) return
+        val network = access.networkCategory()
+        fun record(block: FcmReconnectResult? = null) {
+            access.observationRecord(sample, allowed, (observation as? GmsConnectionObservation.Unknown)?.reason,
+                network, block)
+        }
+        fun skip(reason: FcmReconnectResult): FcmReconnectResult {
+            record(reason.takeUnless { it == FcmReconnectResult.CONNECTED })
+            return reason
+        }
+        if (network == FcmNetwork.UNAVAILABLE) return skip(FcmReconnectResult.NETWORK_UNAVAILABLE)
+        if (sample == null) return skip(FcmReconnectResult.OBSERVATION_UNCLEAR)
+        if (!admitted) return skip(FcmReconnectResult.PROTECTION_OFF)
         var saved = access.store.read()
         val binding = FcmRecoveryPolicy.binding(sample)
-        if (!saved.configured || saved.binding != binding) { access.bindingChanged(sample, saved); return }
-        saved = access.store.rearm(sample, access.elapsedMillis(), access.usableNetwork(),
-            saved.mcsConsumed && access.disconnectedNetwork())
-        val operation = when {
-            FcmRecoveryPolicy.absent(sample, access.elapsedMillis()) -> FcmRecoveryOperation.SERVICE_ABSENT_SEND
-            FcmRecoveryPolicy.mcsRequestEligible(sample, access.elapsedMillis()) && access.disconnectedNetwork() -> FcmRecoveryOperation.PRESENT_DISCONNECTED_MCS
-            else -> return
+        if (!saved.configured || saved.binding != binding) {
+            access.bindingChanged(sample, saved)
+            return skip(FcmReconnectResult.PROTECTION_OFF)
         }
-        if (saved.consumed(operation) || !access.authorized() ||
-            operation == FcmRecoveryOperation.PRESENT_DISCONNECTED_MCS && !access.disconnectedNetwork()) return
-        if (access.store.consume(sample, operation) == null) return
+        val now = access.elapsedMillis()
+        saved = access.store.rearm(sample, now, access.usableNetwork(), saved.mcsConsumed && access.disconnectedNetwork())
+        val operation: FcmRecoveryOperation
+        val reservation: FcmReconnectWindow?
+        when {
+            FcmRecoveryPolicy.reportedConnected(sample, now) -> return skip(FcmReconnectResult.CONNECTED)
+            FcmRecoveryPolicy.absent(sample, now) -> {
+                operation = FcmRecoveryOperation.SERVICE_ABSENT_SEND
+                if (saved.consumed) return skip(FcmReconnectResult.LIMIT_REACHED)
+                record()
+                if (!access.authorized() || access.store.consume(sample, operation) == null)
+                    return FcmReconnectResult.UNAVAILABLE
+                reservation = null
+            }
+            FcmRecoveryPolicy.reportedDisconnected(sample, now) -> {
+                if (sample.observation == SocketObservation.OBSERVED) return skip(FcmReconnectResult.SOCKET_PRESENT)
+                if (!access.disconnectedNetwork()) return skip(FcmReconnectResult.NETWORK_UNAVAILABLE)
+                operation = FcmRecoveryOperation.PRESENT_DISCONNECTED_MCS
+                val plan = FcmReconnectPolicy.plan(saved, sample, now, network)
+                plan.blocked?.let { return skip(it) }
+                record()
+                if (!access.authorized() || !access.disconnectedNetwork()) return FcmReconnectResult.UNAVAILABLE
+                reservation = access.store.reserveReconnect(sample, access.elapsedMillis(), network,
+                    requireNotNull(plan.trigger)) ?: return FcmReconnectResult.UNAVAILABLE
+            }
+            else -> return skip(FcmReconnectResult.OBSERVATION_UNCLEAR)
+        }
         access.operationRecord(FcmRecoveryEventAction.ATTEMPT_CONSUMED, operation, sample, true)
         val live = AtomicBoolean(true)
         val used = AtomicBoolean(false)
@@ -64,39 +97,47 @@ internal class FcmRecoveryCycle(private val access: FcmRecoveryCycleAccess) {
         val correlation = UUID.randomUUID().toString() // Diagnostic-only, never an authority token.
         val began = evidence(FcmRecoveryEventAction.ATTEMPT_CONSUMED, sample, operation = operation)
         optional { access.requestStarted(began, correlation) }
+        fun receipt(result: FcmRecoveryResult) {
+            if (reservation != null) access.store.completeReconnect(reservation, result)
+            optional { access.requestCompleted(evidence(FcmRecoveryEventAction.REQUEST_RESULT, sample, result, operation), correlation) }
+        }
         val result = try {
-            access.request(operation, binding) {
+            access.request(operation, binding, retry = reservation != null && reservation.attempts.size > 1) {
                 runCatching {
                     live.get() && access.authorized() && access.admitted(sample) &&
-                        (operation != FcmRecoveryOperation.PRESENT_DISCONNECTED_MCS || access.disconnectedNetwork()) && access.store.read().let {
-                        it.configured && it.consumed(operation) && it.binding == binding
+                        (reservation == null || access.disconnectedNetwork()) && access.store.read().let {
+                        it.configured && it.consumed(operation) && it.binding == binding &&
+                            (reservation == null || it.reconnect == reservation && reservation.matches(it))
                     } && live.get() && access.current() && used.compareAndSet(false, true)
                 }.getOrDefault(false)
-            }
-        } catch (cancelled: CancellationException) {
-            optional { access.requestCompleted(evidence(FcmRecoveryEventAction.REQUEST_RESULT, sample,
-                FcmRecoveryResult(1, FcmRecoveryStatus.UNKNOWN, FcmRecoveryReason.CANCELLED, operation), operation), correlation) }
-            throw cancelled
+            }.also { require(it.operation == operation) }
         } catch (error: Exception) {
-            optional { access.requestCompleted(evidence(FcmRecoveryEventAction.REQUEST_RESULT, sample,
-                FcmRecoveryResult(1, FcmRecoveryStatus.UNKNOWN, FcmRecoveryReason.BRIDGE_UNAVAILABLE, operation), operation), correlation) }
+            val reason = if (error is CancellationException) FcmRecoveryReason.CANCELLED else FcmRecoveryReason.BRIDGE_UNAVAILABLE
+            // A torn completion still leaves the durable reservation with no receipt, blocking replay.
+            optional { receipt(FcmRecoveryResult(1, FcmRecoveryStatus.UNKNOWN, reason, operation)) }
             throw error
         } finally { live.set(false) }
-        optional { access.requestCompleted(evidence(FcmRecoveryEventAction.REQUEST_RESULT, sample, result, operation), correlation) }
+        receipt(result)
         access.operationRecord(FcmRecoveryEventAction.REQUEST_RESULT, operation, sample, access.authorized(), result)
-        if (!access.current() || !access.authorized()) return
+        if (!access.current() || !access.authorized()) return FcmReconnectResult.UNAVAILABLE
         val afterObservation = access.read()
         val after = afterObservation as? GmsConnectionObservation.Sample
-        if (access.current()) optional {
-            access.observed(afterObservation, after != null && access.authorized() &&
-                runCatching { access.admitted(after) }.getOrDefault(false))
-        }
-        access.record(FcmRecoveryEventAction.READBACK, after, access.authorized(),
+        val accepted = after != null && access.current() && access.authorized() &&
+            runCatching { access.admitted(after) }.getOrDefault(false) && FcmRecoveryPolicy.binding(after) == binding
+        if (access.current()) optional { access.observed(afterObservation, accepted) }
+        access.record(FcmRecoveryEventAction.READBACK, after, accepted,
             unknown = (afterObservation as? GmsConnectionObservation.Unknown)?.reason)
-        if (after != null && access.authorized()) access.store.rearm(after, access.elapsedMillis(), access.usableNetwork(),
-            access.store.read().mcsConsumed && access.disconnectedNetwork())
-        access.finished(access.store.read(), result,
-            after != null && access.current() && access.authorized() && FcmRecoveryPolicy.reportedConnected(after, access.elapsedMillis()))
+        if (accepted && access.current() && access.authorized()) access.store.rearm(after,
+            access.elapsedMillis(), access.usableNetwork(), access.store.read().mcsConsumed && access.disconnectedNetwork())
+        val connected = accepted && access.current() && access.authorized() &&
+            FcmRecoveryPolicy.reportedConnected(after, access.elapsedMillis())
+        access.finished(access.store.read(), result, connected)
+        return when {
+            connected -> FcmReconnectResult.CONNECTED
+            result.status == FcmRecoveryStatus.REQUESTED -> FcmReconnectResult.REQUESTED
+            result.status == FcmRecoveryStatus.NOT_SENT -> FcmReconnectResult.NOT_SENT
+            else -> FcmReconnectResult.UNKNOWN_RESULT
+        }
     }
 
     private fun evidence(action: FcmRecoveryEventAction, sample: GmsConnectionObservation.Sample, result: FcmRecoveryResult? = null,

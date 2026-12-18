@@ -2,6 +2,7 @@ package io.github.originosfcmguardian.ui
 
 import io.github.originosfcmguardian.autoprotection.AutomaticProtectionState
 import io.github.originosfcmguardian.fcmprotection.FcmMaintenanceState
+import io.github.originosfcmguardian.fcmprotection.FcmProtectionIssue
 import io.github.originosfcmguardian.fcmprotection.FcmProtectionUiState
 import io.github.originosfcmguardian.fcmprotection.FcmProtectionConfirmationFailure
 import org.junit.Assert.*
@@ -70,10 +71,26 @@ class PushProtectionPresentationTest {
             val state = on.copy(fcmProtection = fcm)
             assertTrue(pushProtectionRequested(state))
             assertEquals(PushProtectionEnableAction.NONE, pushProtectionEnableAction(state))
-            assertEquals("FCM 保护暂不可用", pushProtectionStatus(state))
+            assertEquals(fcmProtectionIssueTitle(fcm), pushProtectionStatus(state))
+            assertTrue(fcmProtectionGuidance(fcm).isNotBlank())
             assertFalse(fcmProtectionGuidance(fcm).contains("重新确认"))
             assertFalse(fcmProtectionGuidance(fcm).contains("关闭后"))
         }
+    }
+
+    @Test fun automaticRecoveryPreservesOneSwitchAndNeverAsksForManualRepair() {
+        val on = ready.copy(automaticProtection = AutomaticProtectionState(masterEnabled = true, enabled = true))
+        val titles = FcmProtectionIssue.entries.map { issue ->
+            val fcm = FcmProtectionUiState(configured = true, requiresConfirmation = true, issue = issue)
+            val state = on.copy(fcmProtection = fcm)
+            assertTrue(pushProtectionRequested(state))
+            assertTrue(pushProtectionToggleEnabled(state))
+            assertEquals(PushProtectionEnableAction.NONE, pushProtectionEnableAction(state))
+            assertEquals(issue.detail, fcmProtectionGuidance(fcm))
+            assertFalse(listOf("点击", "重试", "重新开启", "重新授权", "重新确认").any { it in issue.detail })
+            pushProtectionStatus(state)
+        }
+        assertEquals(titles.size, titles.toSet().size)
     }
 
     @Test fun resumingMasterWithAnExistingBlockedParentKeepsItsOriginalConsent() {

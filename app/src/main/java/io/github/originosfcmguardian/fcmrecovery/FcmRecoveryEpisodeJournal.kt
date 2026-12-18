@@ -198,6 +198,20 @@ internal class FcmRecoveryEpisodeJournal(
     @Synchronized fun requestStarted(event: FcmRecoveryEvent, correlationId: String) = safely {
         if (event.action !in listOf(FcmRecoveryEventAction.ATTEMPT_CONSUMED, FcmRecoveryEventAction.REQUEST_RESULT) ||
             event.status != null || !episodeCorrelationPattern.matches(correlationId)) return@safely
+        // A new reserved MCS request has its own correlation and time window. An early
+        // route-change follow-up must not overwrite the previous command's result.
+        val previous = value.episodes.lastOrNull()
+        if (event.operation == FcmRecoveryOperation.PRESENT_DISCONNECTED_MCS &&
+            previous?.requestOperation == event.operation && previous.requestStatus == FcmRecoveryStatus.REQUESTED &&
+            previous.processId == processId && previous.processStartedElapsedMillis == processStartedElapsedMillis &&
+            event.elapsedMillis >= maxOf(latestElapsed, previous.lastObservedElapsedMillis,
+                previous.requestElapsedMillis ?: 0) && value.episodes.none { it.requestCorrelationId == correlationId } &&
+            (previous.outcome == FcmRecoveryEpisodeOutcome.OBSERVING ||
+                previous.outcome == FcmRecoveryEpisodeOutcome.COVERAGE_GAP &&
+                    previous.sequence == recentGapSequence && previous.timeoutObserved)) {
+            if (active() != null) closeGap(previous, event.atMillis, event.elapsedMillis)
+            observe(event.copy(action = FcmRecoveryEventAction.OBSERVATION), qualified = true, connected = false)
+        }
         val active = active()
         val index = if (active != null) value.episodes.lastIndex else value.episodes.indexOfLast {
             it.sequence == recentGapSequence && it.outcome == FcmRecoveryEpisodeOutcome.COVERAGE_GAP

@@ -53,15 +53,18 @@ class GuardianUserService : IGuardianUserService.Stub {
     override fun requestDisconnectedFcmRecovery(requestId: Long, expectedBinding: String?, authority: IFcmRecoveryAuthority?): Bundle {
         return requestRecovery(requestId, expectedBinding, authority, FcmRecoveryOperation.PRESENT_DISCONNECTED_MCS)
     }
+    override fun requestDisconnectedFcmRetry(requestId: Long, expectedBinding: String?, authority: IFcmRecoveryAuthority?): Bundle =
+        requestRecovery(requestId, expectedBinding, authority, FcmRecoveryOperation.PRESENT_DISCONNECTED_MCS, retry = true)
     private fun requestRecovery(requestId: Long, expectedBinding: String?, authority: IFcmRecoveryAuthority?,
-        operation: FcmRecoveryOperation): Bundle {
+        operation: FcmRecoveryOperation, retry: Boolean = false): Bundle {
         fun bundle(value: FcmRecoveryResult) = Bundle().apply { putString(FcmRecoveryCodec.KEY, FcmRecoveryCodec.encode(value)) }
         if (getServiceUid() != 2000 || requestId <= 0 || expectedBinding == null || authority == null)
             return bundle(FcmRecoveryResult(requestId, FcmRecoveryStatus.NOT_SENT, FcmRecoveryReason.INVALID_REQUEST, operation))
         val caller = Binder.getCallingUid()
         if (!activeRequests.add(requestId)) return bundle(FcmRecoveryResult(requestId, FcmRecoveryStatus.NOT_SENT, FcmRecoveryReason.BUSY, operation))
-        return try { bundle(fcmRecoveryRunner.request(requestId, caller, expectedBinding,
-            { authority.asBinder().isBinderAlive && authority.authorizeDispatch() }, { requestId in cancelledRequests }, operation)) }
+        return try { bundle(fcmRecoveryRunner.requestGuarded(requestId, caller, expectedBinding,
+            { authority.asBinder().isBinderAlive && authority.authorizeDispatch() }, { requestId in cancelledRequests },
+            operation, execution = null, retry = retry)) }
         catch (_: Throwable) { bundle(FcmRecoveryResult(requestId, FcmRecoveryStatus.UNKNOWN, FcmRecoveryReason.BRIDGE_UNAVAILABLE, operation)) }
         finally { activeRequests.remove(requestId); cancelledRequests.remove(requestId) }
     }

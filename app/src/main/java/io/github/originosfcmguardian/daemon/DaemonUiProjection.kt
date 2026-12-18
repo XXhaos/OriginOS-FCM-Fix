@@ -147,7 +147,8 @@ internal object DaemonUiProjection {
         return FcmRecoveryUiState(configured = saved?.configured == true && root.bytes(DaemonDomainRole.FCM_RECOVERY_HALT) == null,
             storageBlocked = blocked, requiresConfirmation = fcm.requiresConfirmation || blocked,
             detail = if (blocked) "恢复记录异常，已暂停" else fcm.detail,
-            events = saved?.events.orEmpty(), episodesSnapshot = result.getOrNull()?.second ?: FcmRecoveryEpisodeSnapshot())
+            events = saved?.events.orEmpty(), episodesSnapshot = result.getOrNull()?.second ?: FcmRecoveryEpisodeSnapshot(),
+            reconnectAttempts = saved?.reconnect?.attempts.orEmpty(), reconnectedAtMillis = saved?.reconnect?.connectedAtMillis)
     }
 
     private fun hostDetail(status: DaemonAppStatus?, coherent: Boolean): String = when {
@@ -196,7 +197,8 @@ internal object DaemonUiProjection {
         val observation = status?.latestGmsObservation
         if (interrupted || read.isFailure) return FcmProtectionUiState(configured = configured, storageBlocked = true,
             maintenance = if (configured) FcmMaintenanceState.RECONFIRM else FcmMaintenanceState.OFF,
-            requiresConfirmation = configured, latestObservation = observation, detail = "记录异常，已暂停")
+            requiresConfirmation = configured, latestObservation = observation, detail = "记录异常，已暂停",
+            issue = FcmProtectionIssue.STORAGE)
         val (consent, heartbeat, recovery) = read.getOrThrow()
         val pending = root.bytes(DaemonDomainRole.HEARTBEAT_PENDING) != null || heartbeat?.pendingAttempt != null ||
             heartbeat?.pendingArm != null || heartbeat?.pause == HeartbeatPause.OFF_PENDING
@@ -206,14 +208,25 @@ internal object DaemonUiProjection {
                 HeartbeatPause.LEFTOVER_PENDING, HeartbeatPause.STORAGE_FAILURE)
         val sample = observation as? GmsConnectionObservation.Sample
         val fresh = sample?.isFresh(elapsed) == true
-        val confirmation = configured && (!consent.recoveryPrepared || blocked ||
-            fresh && sample != null && !consent.accepts(sample, true))
+        val issue = when {
+            !configured -> null
+            !consent.recoveryPrepared || !recovery.configured || recovery.binding != consent.recoveryBinding ||
+                root.bytes(DaemonDomainRole.FCM_RECOVERY_HALT) != null -> FcmProtectionIssue.SETUP_INCOMPLETE
+            blocked && (heartbeat?.currentEpochUnknown() == true || pending ||
+                heartbeat?.pause in setOf(HeartbeatPause.UNKNOWN_RESULT, HeartbeatPause.LEFTOVER_PENDING)) ->
+                FcmProtectionIssue.MAINTENANCE_PENDING
+            blocked -> FcmProtectionIssue.MAINTENANCE_BLOCKED
+            fresh && sample != null && !consent.accepts(sample, true) -> FcmProtectionIssue.GOOGLE_IDENTITY
+            else -> null
+        }
+        val confirmation = issue != null
         val owner = runCatching { root.bytes(DaemonDomainRole.HEARTBEAT_DAEMON_OWNER)?.let(DaemonHeartbeatOwnerCodec::decode) }.getOrNull()
         val native = heartbeat != null && owner != null && owner.record == root.control && owner.epoch == consent.epoch &&
             owner.generation == heartbeat.generation && owner.binding == heartbeat.bindingDigest &&
             owner.heartbeatBytesDigest == daemonHeartbeatOwnerDigest(heartbeat)
-        val active = hostReady && fresh && !pending && native && heartbeat?.configured == true && heartbeat.pause == null &&
-            heartbeat.remoteSessionId != null && consent.accepts(requireNotNull(sample), false)
+        val active = hostReady && fresh && !pending && !confirmation && native && heartbeat?.configured == true &&
+            heartbeat.pause == null && heartbeat.remoteSessionId != null &&
+            FcmRecoveryPolicy.reportedConnected(requireNotNull(sample), elapsed) && consent.accepts(sample, false)
         val maintenance = when {
             !configured -> FcmMaintenanceState.OFF
             blocked -> FcmMaintenanceState.RECONFIRM
@@ -232,10 +245,10 @@ internal object DaemonUiProjection {
             FcmRecoveryPolicy.qualified(sample, elapsed) && evidence?.admitted == true &&
             evidence.isFreshFor(root.control, sample, status?.sessionStartedElapsed, elapsed)
         return FcmProtectionUiState(configured = configured, requiresConfirmation = confirmation,
-            maintenance = maintenance, recoveryReady = recoveryReady, latestObservation = observation,
+            maintenance = maintenance, recoveryReady = recoveryReady, latestObservation = observation, issue = issue,
             detail = when {
                 !configured -> "尚未开启"
-                confirmation -> "请重新确认以继续保护"
+                issue != null -> issue.detail
                 !hostReady -> "请开启自动保护，并启动 Shizuku"
                 active -> "正在维护连接"
                 !fresh -> "连接状态暂不可用"

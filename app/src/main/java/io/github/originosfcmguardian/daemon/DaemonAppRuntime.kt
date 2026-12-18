@@ -622,8 +622,8 @@ internal object DaemonAppRuntime {
         val host = DaemonWire.appStatus(status)
         if (current == value.committed.record && !host.needsReconciliation &&
             host.status in setOf(DaemonOwnerStatus.ACTIVE, DaemonOwnerStatus.OFF)) {
-            // A living reconciled host must not be quiesced just because a screen reconnects.
-            settleQuiescentIfNeededLocked()
+            // A live observation interval alone is never a reason to revoke a healthy session.
+            settleQuiescentIfNeededLocked(liveSession = host.status == DaemonOwnerStatus.ACTIVE)
             refreshLocked()
             return
         }
@@ -739,10 +739,10 @@ internal object DaemonAppRuntime {
         }
     }
 
-    private suspend fun settleQuiescentIfNeededLocked() {
+    private suspend fun settleQuiescentIfNeededLocked(liveSession: Boolean = false) {
         repeat(8) { attempt ->
             val snapshot = runCatching { client!!.snapshot() }.getOrNull() ?: return
-            if (!DaemonQuiescentHeartbeatSettlement.needsSettlement(snapshot)) return
+            if (!DaemonQuiescentHeartbeatSettlement.needsSettlement(snapshot, liveSession)) return
             val settled = runCatching {
                 client!!.call(DaemonWire.SETTLE_QUIESCENT, Bundle().apply {
                     putBundle("expected", DaemonWire.record(snapshot.control))
