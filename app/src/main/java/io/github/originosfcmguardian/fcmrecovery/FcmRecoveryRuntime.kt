@@ -267,7 +267,7 @@ object FcmRecoveryRuntime {
                     configurationCommitted(saved)
                 }
                 record(event(FcmRecoveryEventAction.CONSENT_ON, sample, true))
-                publish(storage.read(), "恢复已开启。服务缺失时尝试一次，确认持续断开时有限重试。")
+                publish(storage.read(), "恢复已开启。服务缺失时尝试一次，确认持续断开时逐步延长重试间隔。")
                 true
             } finally { remote.retireObservationSession() }
         } } catch (_: Throwable) { blocked(); false }
@@ -375,7 +375,7 @@ object FcmRecoveryRuntime {
                         publish(saved, when {
                             connected -> "随后观察到 FCM 已连接，通知送达情况请在应用中确认。"
                             result.status == FcmRecoveryStatus.UNKNOWN -> "上次请求结果不明，已暂停重试。"
-                            result.operation == FcmRecoveryOperation.PRESENT_DISCONNECTED_MCS -> "仍在观察连接，持续断开时按间隔有限重试。"
+                            result.operation == FcmRecoveryOperation.PRESENT_DISCONNECTED_MCS -> "仍在观察连接，持续断开时逐步延长重试间隔。"
                             else -> "已处理本次服务缺失，等待连接恢复。"
                         })
                     }

@@ -27,6 +27,7 @@ data class GmsAutoHeartbeatUiState(
     val waitingForHost: Boolean = false,
     val resumeBlocked: Boolean = false,
     val manualBlocked: Boolean = true,
+    val lastReason: GmsHeartbeatReason? = null,
 )
 
 internal interface AutomaticHeartbeatBackend {
@@ -69,10 +70,14 @@ internal fun inertColdHeartbeatDaemonMigrationRoot(saved: HeartbeatSnapshot?): B
 internal class HeartbeatDeadline {
     private var lastObserved: Long? = null
     private var deadline: Long? = null
-    fun reset(now: Long) {
+    private var recheckMillis = GMS_HEARTBEAT_RECHECK_MILLIS
+    fun reset(now: Long, result: GmsHeartbeatResult? = null) {
         require(now >= 0 && lastObserved?.let { now >= it } != false)
         lastObserved = now
-        deadline = Math.addExact(now, GMS_AUTO_HEARTBEAT_INTERVAL_MILLIS)
+        val retry = result?.canRecheckBeforeDispatch() == true
+        deadline = Math.addExact(now, if (retry) recheckMillis else GMS_AUTO_HEARTBEAT_INTERVAL_MILLIS)
+        recheckMillis = if (retry) (recheckMillis * 2).coerceAtMost(GMS_AUTO_HEARTBEAT_INTERVAL_MILLIS)
+            else GMS_HEARTBEAT_RECHECK_MILLIS
     }
     fun remaining(now: Long): Long {
         require(now >= 0 && lastObserved?.let { now >= it } != false)
@@ -88,10 +93,7 @@ internal suspend fun waitHeartbeatDeadline(remaining: Long, manual: Channel<Unit
 }
 
 internal fun heartbeatResultNeedsConfirmation(result: GmsHeartbeatResult): Boolean =
-    result.status == GmsHeartbeatStatus.UNKNOWN || result.status == GmsHeartbeatStatus.NOT_SENT &&
-        result.reason !in setOf(GmsHeartbeatReason.OBSERVATION_UNKNOWN, GmsHeartbeatReason.REPORTED_DISCONNECTED,
-            GmsHeartbeatReason.STALE_OBSERVATION, GmsHeartbeatReason.BUSY, GmsHeartbeatReason.INTERVAL_NOT_ELAPSED,
-            GmsHeartbeatReason.EXECUTION_NOT_READY)
+    result.status != GmsHeartbeatStatus.REQUESTED && !result.canRecheckBeforeDispatch()
 
 /** One heartbeat owner; its scope outlives UI and service cancellation solely to acknowledge revoke. */
 internal class GmsAutoHeartbeatController(
@@ -529,7 +531,7 @@ internal class GmsAutoHeartbeatController(
     fun manualUnknown() {
         synchronized(this) {
             closeLocal()
-            mutable.value = mutable.value.copy(lastStatus = GmsHeartbeatStatus.UNKNOWN, paused = true,
+            mutable.value = mutable.value.copy(lastStatus = GmsHeartbeatStatus.UNKNOWN, lastReason = null, paused = true,
                 requiresConfirmation = true, detail = "手动心跳结果不明，自动心跳已暂停；旧请求不重发")
         }
         queueStop(false, HeartbeatPause.UNKNOWN_RESULT, manualUnknown = true, block = HeartbeatResumeBlock.UNKNOWN_RESULT)
@@ -613,7 +615,8 @@ internal class GmsAutoHeartbeatController(
                     dispatched = false
                     synchronized(this@GmsAutoHeartbeatController) { attemptPending = false }
                     publish(saved, when (result.status) {
-                        GmsHeartbeatStatus.NOT_SENT -> "上次未发送（${result.reason}）；完成后至少15分钟再核对"
+                        GmsHeartbeatStatus.NOT_SENT -> if (result.canRecheckBeforeDispatch())
+                            "上次未发送，稍后自动复查" else "上次未发送（${result.reason}）"
                         GmsHeartbeatStatus.REQUESTED -> "上次请求已提交；未验证 ACK、修复或通知收益"
                         GmsHeartbeatStatus.UNKNOWN -> "上次结果不明，已暂停；不自动重试，需重新确认"
                     })
@@ -624,13 +627,13 @@ internal class GmsAutoHeartbeatController(
                                 else if (result.reason == GmsHeartbeatReason.IDENTITY_CHANGED) HeartbeatResumeBlock.IDENTITY_CHANGED else HeartbeatResumeBlock.SECURITY_FAILURE)
                         break
                     }
-                    deadline.reset(clock())
+                    deadline.reset(clock(), result)
                 }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) {
                 synchronized(this@GmsAutoHeartbeatController) { closeLocal() }
                 storageFailure()
-                if (dispatched) mutable.value = mutable.value.copy(lastStatus = GmsHeartbeatStatus.UNKNOWN,
+                if (dispatched) mutable.value = mutable.value.copy(lastStatus = GmsHeartbeatStatus.UNKNOWN, lastReason = null,
                     detail = "心跳结果无法保存，已暂停；不重发旧请求，需重新确认")
                 queueStop(false, HeartbeatPause.STORAGE_FAILURE, block = HeartbeatResumeBlock.STORAGE_FAILURE)
             } finally {
@@ -716,6 +719,7 @@ internal class GmsAutoHeartbeatController(
             paused = value?.pause != null, detail = detail,
             requiresConfirmation = !waiting && (configured && !active || value?.pause != null),
             stopPending = value?.pause == HeartbeatPause.OFF_PENDING, lastStatus = value?.lastStatus,
+            lastReason = value?.lastReason,
             durableConsent = value?.durableConsent != null, consentVersion = value?.durableConsent?.version,
             resumeAuthorized = resumeAuthorized,
             waitingForHost = waiting, resumeBlocked = value?.resumeBlock != null || synchronized(this) { blockedLocally },

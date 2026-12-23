@@ -1,6 +1,7 @@
 package io.github.originosfcmguardian.diagnostics
 
 import io.github.originosfcmguardian.core.gms.GmsHeartbeatStatus
+import io.github.originosfcmguardian.core.gms.GmsHeartbeatReason
 import io.github.originosfcmguardian.gmsheartbeat.GmsAutoHeartbeatUiState
 import io.github.originosfcmguardian.ui.HomeUiState
 import org.junit.Assert.assertArrayEquals
@@ -65,12 +66,20 @@ class DiagnosticHeartbeatStateTest {
         }
     }
 
+    @Test fun refusedHeartbeatExportsOnlyItsBoundedReasonWithoutStartingAnotherRead() {
+        val report = build(GmsAutoHeartbeatUiState(lastStatus = GmsHeartbeatStatus.NOT_SENT,
+            lastReason = GmsHeartbeatReason.INTERVAL_NOT_ELAPSED))
+        assertTrue(heartbeatJson(report).contains("\"lastReason\":\"INTERVAL_NOT_ELAPSED\""))
+        assertTrue(markdown(report).contains("INTERVAL\\_NOT\\_ELAPSED"))
+        assertTrue(heartbeatJson(build(GmsAutoHeartbeatUiState())).contains("\"lastReason\":null"))
+    }
+
     @Test fun bothFormatsExposeOnlyFixedScalarsAndOmitUnstructuredHomeDetails() {
         val report = build(GmsAutoHeartbeatUiState(detail = "private-session-token " + "x".repeat(20_000),
             busy = true, consentVersion = 812_345, manualBlocked = false, lastStatus = GmsHeartbeatStatus.NOT_SENT))
         val fields = heartbeatJson(report)
         assertEquals(setOf("scope", "limitations", "configured", "active", "paused", "stopPending",
-            "durableConsent", "resumeAuthorized", "waitingForHost", "resumeBlocked", "requiresConfirmation", "lastStatus"),
+            "durableConsent", "resumeAuthorized", "waitingForHost", "resumeBlocked", "requiresConfirmation", "lastStatus", "lastReason"),
             Regex("\"([A-Za-z]+)\":").findAll(fields).map { it.groupValues[1] }.toSet())
         assertTrue(fields.contains("\"scope\":\"CURRENT_HOME_MEMORY_PROJECTION\""))
         for (output in listOf(json(report), markdown(report))) {

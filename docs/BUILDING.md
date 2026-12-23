@@ -37,6 +37,18 @@ SDK 路径也可写入本机 `local.properties` 的 `sdk.dir`，不要提交该�
 
 设备测试需要兼容的 Android 设备、Shizuku 和适用的授权环境。主机测试及 lint 不能验证 OriginOS 后台行为、真实 FCM 到达率或设备兼容性。
 
+### 心跳与重连回归检查
+
+修改 FCM 维护逻辑后，可先运行以下主机测试，再执行上面的完整构建。Windows 将 `bash ./gradlew` 换成 `.\gradlew.bat`，并将多行命令合并为一行。
+
+```sh
+bash ./gradlew :app:testDebugUnitTest \
+  --tests '*DaemonFcmProtectionTest' --tests '*GmsAutomaticHeartbeatTest' \
+  --tests '*GmsAutoHeartbeatControllerTest' --tests '*FcmRecoveryCycleTest'
+```
+
+这些用例覆盖休眠计时、未发出请求的复查、结果不明时的防重复处理、短暂回连与长时间断线。实机验收还需核对覆盖升级后原开关、应用选择和自动巡检是否保留，并区分连接状态、心跳应答和应用实际收到消息三个结果。
+
 发行工具测试可运行 `python -m unittest discover -s tools/tests -p "test_*.py"`。Windows 缺少创建符号链接权限时，仅跳过对应的符号链接子分支；Linux CI 仍执行实际权限和符号链接检查。
 
 本地签名构建的文件名可能为 `app-release.apk`。运行权限边界检查时，可用 `tools/verify_privilege_artifacts.ps1 -ReleaseApkPath app/build/outputs/apk/release/app-release.apk` 显式检查该包；默认仍检查普通源码构建的未签名 release。
@@ -60,7 +72,7 @@ Linux/macOS 对应使用 `bash ./gradlew :app:exportReleaseDependencies` 和 `py
 
 运行页的 Artifacts 提供 `android-ci-apks-<提交>` 和 `android-ci-reports-<提交>`，保留 14 天。APK 附带源码提交标识与 SHA-256；Debug 使用该次临时运行环境的调试签名，Release 无正式签名，不能作为官方覆盖升级包。此工作流只做源码检查；Gitea 发布版本后的正式构建、签名与发布由[独立发行工作流](RELEASING.md#github-发行同步)完成。
 
-构建仅在维护者仓库的 `main` 上运行，只有 `contents: read` 权限，checkout 不保留凭据，不读取源站或签名 Secrets；公开 fork/PR 不自动执行。下载附件只包含明确列出的 APK 和测试/lint 报告，不包含 keystore、R8 映射或含本机路径的依赖导出输入。并发提交会取消旧的构建任务，不影响独立的 Release 同步。
+构建仅在维护者仓库的 `main` 或 `v*` 标签上运行，只有 `contents: read` 权限，checkout 不保留凭据，不读取源站或签名 Secrets。公开 fork/PR 不自动执行。下载附件只包含明确列出的 APK 和测试/lint 报告，不包含 keystore、R8 映射或含本机路径的依赖导出输入。同一分支或标签的新运行会取消该引用的旧构建，分支与标签的检查互不取消。
 
 ## Gitea 手动备用 CI 与执行权限
 

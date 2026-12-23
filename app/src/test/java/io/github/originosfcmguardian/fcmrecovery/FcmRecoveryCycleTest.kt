@@ -60,6 +60,7 @@ class FcmRecoveryCycleTest {
         var unknownFirst = false
         var unknownAfter = false
         var socketsUnavailable = false
+        var noMatchingSocket = false
         var optionalThrows = false
         var bindingChanged = false
         var sends = 0
@@ -85,7 +86,7 @@ class FcmRecoveryCycleTest {
             1000, 2000, FcmRecoveryPolicy.SIGNER, "01234567-89ab-cdef-0123-456789abcdef",
             wallMillis(), elapsed, SocketSource(if (socketsUnavailable) SourceCompleteness.UNAVAILABLE else SourceCompleteness.COMPLETE, false),
             SocketSource(if (socketsUnavailable) SourceCompleteness.UNAVAILABLE else SourceCompleteness.COMPLETE,
-                !socketsUnavailable && state == GcmConnectionState.REPORTED_CONNECTED), true, emptyList(),
+                !socketsUnavailable && !noMatchingSocket && state == GcmConnectionState.REPORTED_CONNECTED), true, emptyList(),
             GcmServiceSource(state, SourceCompleteness.COMPLETE, wallMillis(), elapsed, 0))
         override suspend fun read(): GmsConnectionObservation {
             elapsed += 20; reads++
@@ -142,7 +143,7 @@ class FcmRecoveryCycleTest {
         it.afterState = it.firstState
     }
 
-    @Test fun prolongedCellularOutageRetriesWithBackoffAcrossRoundTripsThenStopsUntilConnected() = runBlocking {
+    @Test fun prolongedCellularOutageMaintainsAStableBoundedWindowUntilConnected() = runBlocking {
         val a = offline()
         suspend fun poll() = FcmRecoveryCycle(a).checkConnection()
         assertEquals(FcmReconnectResult.REQUESTED, poll())
@@ -158,12 +159,28 @@ class FcmRecoveryCycleTest {
             assertEquals(FcmReconnectResult.REQUESTED, poll())
             assertEquals(first, a.authority.mcsMarker)
         }
-        a.elapsed += 5 * 60 * 60_000L
-        assertEquals(FcmReconnectResult.LIMIT_REACHED, poll())
         assertEquals(4, a.sends)
         assertEquals(listOf(false, true, true, true), a.retries)
         assertEquals(4, a.journal.snapshot().episodes.count { it.requestStatus == FcmRecoveryStatus.REQUESTED })
         assertTrue(a.operations.all { it == FcmRecoveryOperation.PRESENT_DISCONNECTED_MCS })
+        repeat(12) {
+            val previous = a.store.read().reconnect!!
+            a.elapsed = previous.attempts.last().elapsedMillis + 1_800_000 - 21
+            assertEquals(FcmReconnectResult.COOLDOWN, poll())
+            a.elapsed++
+            assertEquals(FcmReconnectResult.REQUESTED, poll())
+            assertTrue(a.retries.last())
+            assertEquals(first, a.authority.mcsMarker)
+            val after = a.store.read()
+            assertEquals(4, after.reconnect!!.attempts.size)
+            assertEquals(previous.attempts.first(), after.reconnect.attempts.first())
+            assertEquals(previous.attempts.last(), after.reconnect.attempts[2])
+            a.authority.value = FcmRecoveryStoreCodec.decode(FcmRecoveryStoreCodec.encode(after))
+            assertEquals(after, a.store.read())
+            assertEquals(FcmReconnectResult.COOLDOWN, poll())
+        }
+        assertEquals(16, a.sends)
+        a.elapsed += 5 * 60 * 60_000L
         a.afterState = GcmConnectionState.REPORTED_CONNECTED
         assertEquals(FcmReconnectResult.CONNECTED, poll())
         assertFalse(a.store.read().mcsConsumed)
@@ -203,13 +220,13 @@ class FcmRecoveryCycleTest {
         assertEquals(FcmNetwork.OTHER, fcmNetworkCategory(false, false, false))
     }
 
-    @Test fun switchAfterAutomaticBudgetGivesOneLastOpportunityAndNoFurtherReplay() = runBlocking {
+    @Test fun switchAfterFastRetriesIsRetainedAcrossMaintenanceAndDoesNotGrantAnotherBurst() = runBlocking {
         val a = offline()
         suspend fun poll() = FcmRecoveryCycle(a).checkConnection()
         poll()
         repeat(3) { a.elapsed += 1_000_000; assertEquals(FcmReconnectResult.REQUESTED, poll()) }
-        a.elapsed += 18_000_000
-        assertEquals(FcmReconnectResult.LIMIT_REACHED, poll())
+        a.elapsed += 90_000
+        assertEquals(FcmReconnectResult.COOLDOWN, poll())
         a.network = false
         assertEquals(FcmReconnectResult.NETWORK_UNAVAILABLE, poll())
         a.network = true
@@ -217,8 +234,15 @@ class FcmRecoveryCycleTest {
         assertEquals(FcmReconnectResult.REQUESTED, poll())
         a.route = FcmNetwork.CELLULAR
         a.elapsed += 18_000_000
-        assertEquals(FcmReconnectResult.LIMIT_REACHED, poll())
-        assertEquals(5, a.sends)
+        assertEquals(FcmReconnectResult.REQUESTED, poll())
+        assertEquals(FcmReconnectResult.COOLDOWN, poll())
+        a.route = FcmNetwork.WIFI
+        a.elapsed += 61_000
+        assertEquals(FcmReconnectResult.COOLDOWN, poll())
+        val attempts = a.store.read().reconnect!!.attempts
+        assertEquals(1, attempts.count { it.trigger == FcmReconnectTrigger.NETWORK_CHANGED })
+        assertEquals(5, attempts.size)
+        assertEquals(6, a.sends)
     }
 
     @Test fun consumedMarkerCannotBeClearedByAConnectedSamplePredatingTheLastRetry() = runBlocking {
@@ -247,11 +271,60 @@ class FcmRecoveryCycleTest {
         assertEquals(FcmReconnectResult.COOLDOWN, poll())
         repeat(3) { a.elapsed += 900_000; assertEquals(FcmReconnectResult.REQUESTED, poll()) }
         a.elapsed += 900_000
-        assertEquals(FcmReconnectResult.LIMIT_REACHED, poll())
+        assertEquals(FcmReconnectResult.COOLDOWN, poll())
         assertEquals(5, a.sends)
         assertEquals(5, a.store.read().reconnect!!.attempts.size)
         assertEquals(listOf(false, true, true, true, true), a.retries)
         assertEquals(a.store.read(), FcmRecoveryStoreCodec.decode(FcmRecoveryStoreCodec.encode(a.store.read())))
+    }
+
+    @Test fun briefConnectedReadbackCannotResetCooldownAcrossRestartsOrUnknownSocketTables() = runBlocking {
+        for (differentNetwork in listOf(false, true)) {
+            val a = offline().also { it.noMatchingSocket = true }
+            a.afterState = GcmConnectionState.REPORTED_CONNECTED
+            assertEquals(FcmReconnectResult.CONNECTED, FcmRecoveryCycle(a).checkConnection())
+            val saved = a.store.read()
+            assertFalse(saved.mcsConsumed)
+            val last = saved.reconnect!!.attempts.single()
+            a.authority.value = FcmRecoveryStoreCodec.decode(FcmRecoveryStoreCodec.encode(saved))
+            a.afterState = GcmConnectionState.REPORTED_DISCONNECTED
+            if (differentNetwork) a.route = FcmNetwork.WIFI
+            a.elapsed += 32_000
+            assertEquals(FcmReconnectResult.COOLDOWN, FcmRecoveryCycle(a).checkConnection())
+            val delay = if (differentNetwork) 60_000L else 120_000L
+            a.elapsed = last.elapsedMillis + delay - 21
+            assertEquals(FcmReconnectResult.COOLDOWN, FcmRecoveryCycle(a).checkConnection())
+            a.elapsed++
+            assertEquals(FcmReconnectResult.REQUESTED, FcmRecoveryCycle(a).checkConnection())
+            assertEquals(2, a.sends)
+        }
+    }
+
+    @Test fun maintenanceNeedsFreshJointEvidenceAndNeverRollsPastAnUncertainReceipt() = runBlocking {
+        for (reason in listOf(FcmRecoveryReason.TIMED_OUT, FcmRecoveryReason.AUTHORITY_LOST)) {
+            val a = offline()
+            suspend fun poll() = FcmRecoveryCycle(a).checkConnection()
+            repeat(4) { assertEquals(FcmReconnectResult.REQUESTED, poll()); a.elapsed += 1_800_000 }
+            a.socketsUnavailable = true
+            assertEquals(FcmReconnectResult.OBSERVATION_UNCLEAR, poll())
+            a.socketsUnavailable = false
+            a.network = false
+            assertEquals(FcmReconnectResult.NETWORK_UNAVAILABLE, poll())
+            a.network = true
+            a.allowed = false
+            assertEquals(FcmReconnectResult.PROTECTION_OFF, poll())
+            a.allowed = true
+            a.result = FcmRecoveryResult(1, if (reason == FcmRecoveryReason.TIMED_OUT)
+                FcmRecoveryStatus.UNKNOWN else FcmRecoveryStatus.NOT_SENT, reason)
+            val expected = if (reason == FcmRecoveryReason.TIMED_OUT) FcmReconnectResult.UNKNOWN_RESULT
+                else FcmReconnectResult.NOT_SENT
+            assertEquals(expected, poll())
+            a.authority.value = FcmRecoveryStoreCodec.decode(FcmRecoveryStoreCodec.encode(a.store.read()))
+            a.elapsed += 86_400_000L
+            a.route = FcmNetwork.WIFI
+            assertEquals(expected, poll())
+            assertEquals(5, a.sends)
+        }
     }
 
     @Test fun pendingCancelledUnknownAndLegacyMarkersNeverAuthorizeRetry() = runBlocking {

@@ -32,7 +32,7 @@ import io.github.originosfcmguardian.fcmrecovery.FcmRecoveryUiState
 
 @Composable internal fun FcmRecoveryConfirmation(onConfirm: () -> Unit, onDismiss: () -> Unit) {
     AlertDialog(onDismissRequest = onDismiss, title = { Text("开启 FCM 恢复？") },
-        text = { Text("允许 Guardian 在保护和 Shizuku 就绪、身份一致且网络可用时尝试恢复 FCM。服务缺失时尝试一次，明确持续断开时按间隔有限重试。结果不明时不重复发送。仅保存不含消息内容的状态摘要，连接恢复不保证通知送达。") },
+        text = { Text("允许 Guardian 在保护和 Shizuku 就绪、身份一致且网络可用时尝试恢复 FCM。服务缺失时尝试一次，持续断开时逐步延长重试间隔，之后每半小时最多自动尝试一次。结果不明时不重复发送。仅保存不含消息内容的状态摘要，连接恢复不保证通知送达。") },
         confirmButton = { TextButton(onClick = onConfirm) { Text("确认开启恢复") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } })
 }

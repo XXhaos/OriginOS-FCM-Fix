@@ -71,13 +71,16 @@ internal class GmsAutomaticHeartbeatGate(private val clock: () -> Long) {
         current.live.set(false)
         return true
     }
-    @Synchronized fun ended(cap: GmsAutoCapability?, status: GmsHeartbeatStatus, settled: Boolean) {
-        if (status == GmsHeartbeatStatus.UNKNOWN || !settled) {
+    @Synchronized fun ended(cap: GmsAutoCapability?, result: GmsHeartbeatResult, settled: Boolean) {
+        if (result.status == GmsHeartbeatStatus.UNKNOWN || !settled) {
             capability?.live?.set(false)
             // A blocked owner cannot be bypassed by rearming before its worker has actually exited.
             if (!settled) blocked = workerActive
+        } else if (cap != null && capability === cap && result.canRecheckBeforeDispatch()) {
+            // Never advance a later deadline installed by a manual request during validation.
+            cap.nextAllowed = maxOf(cap.nextAllowed, Math.addExact(clock(), GMS_HEARTBEAT_RECHECK_MILLIS))
         } else manualEvent()
-        if (cap != null && status == GmsHeartbeatStatus.UNKNOWN) cap.live.set(false)
+        if (cap != null && result.status == GmsHeartbeatStatus.UNKNOWN) cap.live.set(false)
     }
     @Synchronized fun workerEntered() { workerActive = true }
     @Synchronized fun workerExited() { workerActive = false; blocked = false }

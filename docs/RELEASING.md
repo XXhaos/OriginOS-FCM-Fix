@@ -1,6 +1,8 @@
 # 发布说明
 
-当前版本配置为 `1.3.0 / versionCode 130`。本版改进 FCM 持续断开后的自动重连、网络切换复查和保护接续。发布前先完成主机检查和实机验收。通过后将主分支与版本标签推送到源站，并核对 GitHub 对应提交的检查、签名与发行附件。`1.2.0 / 120` 及更早版本保留原有发行文件。
+当前版本为 `1.4.0 / versionCode 140`，应用 ID 为 `io.github.originosfcmguardian`，minSdk 30，targetSdk 37。修复内容和实机验证范围见[更新记录](../CHANGELOG.md#140)。保留 `1.3.0 / 130` 及更早版本的原有发行文件。
+
+本版使用 `v1.4.0` 标签和同名版本的 Gitea 正式发行说明。源站不附加本地构建包。发布后核对两站的主分支与标签提交、GitHub 的构建和签名任务，以及[正式发行页](https://github.com/XXhaos/OriginOS-FCM-Fix/releases/tag/v1.4.0)上的四份附件。设备验收使用下载后核验过的 `OriginOS-FCM-Guardian-1.4.0.apk`，并检查覆盖安装后保护是否自动接续。
 
 应用内更新只读取 GitHub 最新非预发布 Release，要求正式 APK、`artifact-manifest.json` 的既定命名与字段匹配。下载须通过 HTTPS 来源、大小和 SHA-256 核验，安装前再次检查包名、更高版本码、兼容签名与最低系统版本；仅由系统安装器确认覆盖安装。不要发布缺失或不匹配的附件，不要将本地测试包当作正式更新上传。
 
@@ -81,12 +83,12 @@ d662d39e97573ed1759994033584109eb26d06b57c7cae81a7cf3d4d840dfa9d
 
 ### 发布新版本
 
-支持**直接推送版本标签**或**在 Gitea 网页发布 Release** 两种零算力消耗触发方式（所有编译、测试与原证书签名均在 GitHub 云端运行器完成，源站仅提供轻量 Git 镜像与元数据读取）：
+编译、测试与原证书签名在 GitHub 托管运行器完成，源站负责 Git 镜像与发行信息。发布步骤如下。
 
-1. 在源码中更新 `versionName`、`versionCode` 与 `CHANGELOG.md` 对应版本小节：例如标签 `v1.3.0` 对应 `versionName = "1.3.0"`，版本码必须高于所有已发布版本。审查后提交到 Gitea 的 `main`。
-2. 任选一种方式标记发版：
-   - **方式 A（推荐，直接推标签）**：在推送 `main` 时顺带创建并推送版本标签（如 `git tag -a v1.3.0 -m "OriginOS FCM Guardian 1.3.0" && git push --atomic origin main v1.3.0`），无需打开网页创建 Release；GitHub 会自动核验该标签提交的 `versionName` 并提取 `CHANGELOG.md` 对应段落作为发布说明。
-   - **方式 B（源站网页发布 Release）**：在 Gitea 选择该提交发布非草稿、零附件的 Release；GitHub 会优先按源站 Release 的标题、说明与预发布标记同步。若在源站保存为草稿（Draft），则不会触发公开出包。
+1. 在源码中更新 `versionName`、`versionCode` 与 `CHANGELOG.md` 对应版本小节。例如标签 `v1.4.0` 对应 `versionName = "1.4.0"` 和 `versionCode = 140`，版本码必须高于所有已发布版本。审查后提交到 Gitea 的 `main`。
+2. 创建带说明的版本标签，使用 `git push --atomic origin main refs/tags/v1.4.0` 一起推送主分支和标签。仅推标签就能触发正式发行，GitHub 会从标签提交的 `CHANGELOG.md` 提取该版本说明。
+   - 如需在 Gitea 的发行列表中展示该版本，选择已有标签发布非草稿、零附件的正式 Release。标题采用 `OriginOS FCM Guardian 1.4.0`，正文沿用对应更新记录。不要重建或移动标签。
+   - 也可以直接在 Gitea 网页为目标提交创建版本标签并发布 Release。同步时优先使用源站 Release 的标题、说明和预发布标记。源站已有草稿的标签会跳过。
 3. 等待 Git 镜像与 GitHub 自动衔接：代码或 `v*` 标签同步到 GitHub 后，`Android build and checks` 先执行构建检查；检查通过后通过 `workflow_run` **立即自动触发** `Mirror Gitea releases`（另有每小时第 23、53 分钟定时巡检与手动 `Run workflow` 兜底）。
 4. GitHub 针对标签的精确提交运行主机测试、lint、依赖声明和权限边界检查，构建 R8 Release；随后在独立临时运行器（`guardian-release` 环境）使用原证书签名，生成 APK、精确提交的源码 ZIP、manifest 和 SHA256SUMS。全部上传并核验后自动公开对应 GitHub Release。
 

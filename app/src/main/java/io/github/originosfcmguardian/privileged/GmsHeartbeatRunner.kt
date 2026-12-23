@@ -35,7 +35,9 @@ internal class GmsHeartbeatRunner(
     private val portFactory: () -> GmsConnectionReadPort = ::SystemGmsConnectionReadPort,
     private val launch: () -> Process = { ProcessBuilder(GMS_HEARTBEAT_ARGV).start() },
     private val budgetMillis: Long = 8_000,
-    clock: () -> Long = { System.nanoTime() / 1_000_000 },
+    // Admission and the host deadline must count the same time, including deep sleep.
+    // Short per-call execution budgets below deliberately remain separate.
+    clock: () -> Long = android.os.SystemClock::elapsedRealtime,
     private val armDiagnostic: (GmsHeartbeatArmDiagnostic) -> Unit = { value ->
         // Only one failed initialization record: no raw identities, payloads or exception messages.
         runCatching { android.util.Log.w("GuardianHeartbeat", "arm=${value.reason} stage=${value.stage} " +
@@ -244,18 +246,18 @@ internal class GmsHeartbeatRunner(
         }
         try {
             while (true) {
-                interruption()?.let { return gate.failure(requestId, it, abandon = true).also { result -> automatic.ended(cap, result.status, future.isDone) } }
+                interruption()?.let { return gate.failure(requestId, it, abandon = true).also { result -> automatic.ended(cap, result, future.isDone) } }
                 try {
                     val result = future.get(minOf((deadline - System.nanoTime()).coerceAtLeast(1),
                         TimeUnit.MILLISECONDS.toNanos(20)), TimeUnit.NANOSECONDS)
                     return (interruption()?.let { gate.failure(requestId, it, abandon = true) } ?: result)
-                        .also { automatic.ended(cap, it.status, true) }
+                        .also { automatic.ended(cap, it, true) }
                 } catch (_: TimeoutException) { }
             }
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
-            return gate.failure(requestId, GmsHeartbeatReason.CANCELLED, abandon = true).also { automatic.ended(cap, it.status, future.isDone) }
-        } catch (_: Throwable) { return gate.failure(requestId, GmsHeartbeatReason.BRIDGE_UNAVAILABLE, abandon = true).also { automatic.ended(cap, it.status, future.isDone) } }
+            return gate.failure(requestId, GmsHeartbeatReason.CANCELLED, abandon = true).also { automatic.ended(cap, it, future.isDone) }
+        } catch (_: Throwable) { return gate.failure(requestId, GmsHeartbeatReason.BRIDGE_UNAVAILABLE, abandon = true).also { automatic.ended(cap, it, future.isDone) } }
         finally { gate.failure(requestId, GmsHeartbeatReason.CANCELLED, abandon = true); settlement.abandonQueued(); future.cancel(true) }
     }
     fun close() { automatic.close(); worker.shutdownNow() }

@@ -114,6 +114,7 @@ fun encodeCombinedDiagnosticMarkdown(report: CombinedDiagnosticReport): ByteArra
             row("心跳恢复阻断", resumeBlocked)
             row("心跳需重新确认", requiresConfirmation)
             row("心跳最近请求状态", lastStatus?.name)
+            row("心跳最近请求原因", lastReason?.name)
         }
 
         section("FCM 恢复事件")

@@ -394,7 +394,8 @@ fun encodeCombinedDiagnosticReport(report: CombinedDiagnosticReport): ByteArray 
             field("waitingForHost", waitingForHost)
             field("resumeBlocked", resumeBlocked)
             field("requiresConfirmation", requiresConfirmation)
-            field("lastStatus", lastStatus?.name, comma = false)
+            field("lastStatus", lastStatus?.name)
+            field("lastReason", lastReason?.name, comma = false)
         }
         append('}')
         append(",\"fcmConnectionRead\":{")
@@ -417,6 +418,7 @@ fun encodeCombinedDiagnosticReport(report: CombinedDiagnosticReport): ByteArray 
         field("storageBlocked", report.fcmRecoveryTrial.storageBlocked)
         field("requiresConfirmation", report.fcmRecoveryTrial.requiresConfirmation)
         field("reconnectedAtEpochMillis", report.fcmRecoveryTrial.reconnectedAtMillis)
+        field("reconnectHistoryScope", "FIRST_REQUEST_NETWORK_CHANGE_AND_UP_TO_THREE_RECENT_AUTOMATIC_RETRIES")
         append("\"reconnectAttempts\":[")
         report.fcmRecoveryTrial.reconnectAttempts.takeLast(5).forEachIndexed { index, attempt ->
             if (index > 0) append(',')

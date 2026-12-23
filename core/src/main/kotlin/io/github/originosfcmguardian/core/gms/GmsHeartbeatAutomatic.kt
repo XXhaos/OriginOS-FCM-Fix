@@ -3,6 +3,16 @@ package io.github.originosfcmguardian.core.gms
 import java.security.MessageDigest
 
 const val GMS_AUTO_HEARTBEAT_INTERVAL_MILLIS = 900_000L
+const val GMS_HEARTBEAT_RECHECK_MILLIS = 60_000L
+
+/** Only a definite refusal before launch may shorten the next eligibility check. */
+fun GmsHeartbeatResult.canRecheckBeforeDispatch() = status == GmsHeartbeatStatus.NOT_SENT && when (reason) {
+    GmsHeartbeatReason.OBSERVATION_UNKNOWN, GmsHeartbeatReason.REPORTED_DISCONNECTED,
+    GmsHeartbeatReason.STALE_OBSERVATION, GmsHeartbeatReason.BUSY,
+    GmsHeartbeatReason.INTERVAL_NOT_ELAPSED, GmsHeartbeatReason.EXECUTION_NOT_READY -> true
+    else -> false
+}
+
 data class GmsAutoSession(val id: String, val generation: Long, val bindingDigest: String) {
     init {
         require(id.matches(Regex("[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}")))

@@ -53,6 +53,20 @@ internal data class FcmReconnectWindow(
     fun matches(saved: FcmRecoverySnapshot) = connectedAtMillis == null && saved.mcsConsumed &&
         binding == saved.binding && boot == saved.mcsConsumedBoot &&
         attempts.first().atMillis == saved.mcsConsumedAt && attempts.first().elapsedMillis == saved.mcsConsumedElapsed
+
+    /** The first reservation anchors the independent marker. Preserve it, the one network
+     * change and the most recent automatic attempts, including a possibly missing receipt.
+     * The on-disk v4 bounds stay unchanged even through an extended outage. */
+    fun append(attempt: FcmReconnectAttempt): FcmReconnectWindow {
+        check(connectedAtMillis == null && attempts.last().canFollow())
+        val next = attempts.toMutableList()
+        if (attempt.trigger == FcmReconnectTrigger.AUTOMATIC &&
+            attempts.drop(1).count { it.trigger == FcmReconnectTrigger.AUTOMATIC } == 3) {
+            val oldest = (1 until next.size).first { next[it].trigger == FcmReconnectTrigger.AUTOMATIC }
+            next.removeAt(oldest)
+        }
+        return copy(attempts = next + attempt)
+    }
 }
 
 internal data class FcmReconnectPlan(val trigger: FcmReconnectTrigger? = null, val blocked: FcmReconnectResult? = null) {
@@ -62,6 +76,10 @@ internal data class FcmReconnectPlan(val trigger: FcmReconnectTrigger? = null, v
 internal object FcmReconnectPolicy {
     private val delays = longArrayOf(120_000, 300_000, 900_000)
     private const val MIN_INTERVAL = 60_000L
+    private const val MAINTENANCE_INTERVAL = 30 * 60_000L
+
+    private fun routeChanged(previous: FcmNetwork, current: FcmNetwork) =
+        previous != FcmNetwork.UNKNOWN && current != FcmNetwork.UNKNOWN && previous != current
 
     fun plan(saved: FcmRecoverySnapshot, sample: GmsConnectionObservation.Sample, now: Long,
         network: FcmNetwork): FcmReconnectPlan {
@@ -70,7 +88,18 @@ internal object FcmReconnectPolicy {
             return stop(FcmReconnectResult.PROTECTION_OFF)
         if (network == FcmNetwork.UNAVAILABLE) return stop(FcmReconnectResult.NETWORK_UNAVAILABLE)
         if (!FcmRecoveryPolicy.mcsRequestEligible(sample, now)) return stop(FcmReconnectResult.OBSERVATION_UNCLEAR)
-        if (!saved.mcsConsumed) return FcmReconnectPlan(FcmReconnectTrigger.AUTOMATIC)
+        val observed = sample.gcmService.elapsedRealtimeMillis ?: return stop(FcmReconnectResult.OBSERVATION_UNCLEAR)
+        if (!saved.mcsConsumed) {
+            // A brief positive readback can close an outage before the very next poll.
+            // Keep a rate limit across that boundary, including after host restart.
+            val previous = saved.reconnect?.takeIf { it.connectedAtMillis != null &&
+                it.binding == saved.binding && it.boot == sample.bootId }?.attempts?.last()
+            if (previous != null) {
+                val minimum = if (routeChanged(previous.network, network)) MIN_INTERVAL else delays.first()
+                if (observed - previous.elapsedMillis < minimum) return stop(FcmReconnectResult.COOLDOWN)
+            }
+            return FcmReconnectPlan(FcmReconnectTrigger.AUTOMATIC)
+        }
         // Preserve the original single opportunity when the UID socket tables are unreadable.
         // Additional requests require complete, fresh, joint evidence on both IP families.
         if (!FcmRecoveryPolicy.disconnected(sample, now)) return stop(FcmReconnectResult.OBSERVATION_UNCLEAR)
@@ -80,13 +109,15 @@ internal object FcmReconnectPolicy {
         if (last.status == null || last.status == FcmRecoveryStatus.UNKNOWN) return stop(FcmReconnectResult.UNKNOWN_RESULT)
         if (!last.canFollow()) return stop(FcmReconnectResult.NOT_SENT)
         val automaticRetries = window.attempts.drop(1).count { it.trigger == FcmReconnectTrigger.AUTOMATIC }
-        val gap = (sample.gcmService.elapsedRealtimeMillis ?: return stop(FcmReconnectResult.OBSERVATION_UNCLEAR)) - last.elapsedMillis
+        val gap = observed - last.elapsedMillis
         if (gap < MIN_INTERVAL) return stop(FcmReconnectResult.COOLDOWN)
-        val changed = network != FcmNetwork.UNKNOWN && last.network != FcmNetwork.UNKNOWN &&
-            network != last.network && window.attempts.none { it.trigger == FcmReconnectTrigger.NETWORK_CHANGED }
+        val changed = routeChanged(last.network, network) &&
+            window.attempts.none { it.trigger == FcmReconnectTrigger.NETWORK_CHANGED }
         if (changed) return FcmReconnectPlan(FcmReconnectTrigger.NETWORK_CHANGED)
-        if (automaticRetries >= delays.size) return stop(FcmReconnectResult.LIMIT_REACHED)
-        if (gap < delays[automaticRetries]) return stop(FcmReconnectResult.COOLDOWN)
+        // Keep watching on the existing poll. Long outages get at most one automatic
+        // request per half hour, never a new burst or a catch-up loop after sleep.
+        val delay = delays.getOrElse(automaticRetries) { MAINTENANCE_INTERVAL }
+        if (gap < delay) return stop(FcmReconnectResult.COOLDOWN)
         return FcmReconnectPlan(FcmReconnectTrigger.AUTOMATIC)
     }
 }

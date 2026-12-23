@@ -124,7 +124,7 @@ internal object DaemonUiProjection {
         return GmsAutoHeartbeatUiState(configured = configured, active = active,
             paused = configured && !active, detail = fcm.detail,
             requiresConfirmation = configured && (blocked || fcm.requiresConfirmation), stopPending = false,
-            lastStatus = saved?.lastStatus, durableConsent = saved?.durableConsent != null,
+            lastStatus = saved?.lastStatus, lastReason = saved?.lastReason, durableConsent = saved?.durableConsent != null,
             consentVersion = saved?.durableConsent?.version,
             resumeAuthorized = configured && !blocked && !pending && saved?.durableConsent != null,
             waitingForHost = configured && fcm.maintenance == FcmMaintenanceState.WAITING_HOST,

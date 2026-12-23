@@ -1,6 +1,7 @@
 package io.github.originosfcmguardian.diagnostics
 
 import io.github.originosfcmguardian.core.gms.GmsHeartbeatStatus
+import io.github.originosfcmguardian.core.gms.GmsHeartbeatReason
 import io.github.originosfcmguardian.gmsheartbeat.GmsAutoHeartbeatUiState
 
 /** Fixed Home memory flags only; no live authority check, request count or result timestamp. */
@@ -15,6 +16,7 @@ data class DiagnosticHeartbeatState(
     val resumeBlocked: Boolean = false,
     val requiresConfirmation: Boolean = false,
     val lastStatus: GmsHeartbeatStatus? = null,
+    val lastReason: GmsHeartbeatReason? = null,
 )
 
 internal fun diagnosticHeartbeatState(state: GmsAutoHeartbeatUiState) = DiagnosticHeartbeatState(
@@ -28,6 +30,7 @@ internal fun diagnosticHeartbeatState(state: GmsAutoHeartbeatUiState) = Diagnost
     resumeBlocked = state.resumeBlocked,
     requiresConfirmation = state.requiresConfirmation,
     lastStatus = state.lastStatus,
+    lastReason = state.lastReason,
 )
 
 internal const val DIAGNOSTIC_HEARTBEAT_SCOPE = "CURRENT_HOME_MEMORY_PROJECTION"

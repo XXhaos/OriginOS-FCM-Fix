@@ -231,13 +231,28 @@ class GmsAutoHeartbeatControllerTest {
             f.due(); assertEquals(reason.name, 1, f.backend.requests)
         }
     }
-    @Test fun transientUnsentObservationWaitsAnotherFullIntervalWithoutRevocation() = runBlocking {
-        for (reason in listOf(GmsHeartbeatReason.OBSERVATION_UNKNOWN, GmsHeartbeatReason.EXECUTION_NOT_READY)) Fixture().use { f ->
+    @Test fun transientUnsentChecksBackOffWithoutUsingAFullHeartbeatIntervalOrReplaying() = runBlocking {
+        for (reason in listOf(GmsHeartbeatReason.OBSERVATION_UNKNOWN, GmsHeartbeatReason.EXECUTION_NOT_READY,
+            GmsHeartbeatReason.BUSY, GmsHeartbeatReason.STALE_OBSERVATION, GmsHeartbeatReason.INTERVAL_NOT_ELAPSED,
+            GmsHeartbeatReason.REPORTED_DISCONNECTED)) Fixture().use { f ->
             f.backend.result = GmsHeartbeatResult.notSent(1, reason)
             assertTrue(f.controller.confirm()); f.due()
             assertEquals(0, f.backend.revokes); assertTrue(f.controller.state.value.active)
-            assertFalse(f.controller.state.value.requiresConfirmation); assertEquals(900_000L, f.waits.last())
-            f.due(); assertEquals(2, f.backend.requests)
+            assertFalse(f.controller.state.value.requiresConfirmation)
+            for (delay in listOf(60_000L, 120_000L, 240_000L, 480_000L, 900_000L, 900_000L)) {
+                assertEquals(delay, f.waits.last())
+                val before = f.backend.requests
+                f.now += delay - 1; f.wake.send(Unit); yield()
+                assertEquals(before, f.backend.requests)
+                f.now++; f.wake.send(Unit); yield()
+                assertEquals(before + 1, f.backend.requests)
+            }
+            f.backend.result = GmsHeartbeatResult(2, GmsHeartbeatStatus.REQUESTED, GmsHeartbeatReason.COMMAND_ACCEPTED)
+            f.due(); assertEquals(900_000L, f.waits.last())
+            f.backend.result = GmsHeartbeatResult.notSent(3, reason)
+            f.due(); assertEquals(60_000L, f.waits.last())
+            f.controller.manualHeartbeatChanged(); yield()
+            assertEquals(900_000L, f.waits.last())
         }
     }
     @Test fun manualUnknownClosesAutomaticSessionAndPersistsUnknownWithoutTargetMutation() = runBlocking {

@@ -122,7 +122,7 @@ class GmsAutomaticHeartbeatTest {
             } finally { runner.close() }
         }
     }
-    @Test fun preDispatchFenceRefusalRemainsRetryableWithSameCapabilityAfterNormalInterval() {
+    @Test fun preDispatchFenceRefusalAllowsFreshValidationAfterOneMinuteWithoutShorteningRealSendInterval() {
         var time = 0L
         var launches = 0
         var ready = false
@@ -152,10 +152,16 @@ class GmsAutomaticHeartbeatTest {
             assertFalse(io.github.originosfcmguardian.gmsheartbeat.heartbeatResultNeedsConfirmation(declined))
             assertTrue(io.github.originosfcmguardian.gmsheartbeat.heartbeatResultNeedsConfirmation(
                 GmsHeartbeatResult.unknown(3, GmsHeartbeatReason.EXECUTION_NOT_READY)))
-            ready = true; time += GMS_AUTO_HEARTBEAT_INTERVAL_MILLIS
+            ready = true; time += GMS_HEARTBEAT_RECHECK_MILLIS - 1
+            assertEquals(GmsHeartbeatReason.INTERVAL_NOT_ELAPSED, runner.requestAutomaticGuarded(3, caller, session,
+                UUID.randomUUID().toString(), { false }, fence).reason)
+            time++
             assertEquals(GmsHeartbeatStatus.REQUESTED, runner.requestAutomaticGuarded(4, caller, session,
                 UUID.randomUUID().toString(), { false }, fence).status)
             drain()
+            time += GMS_AUTO_HEARTBEAT_INTERVAL_MILLIS - 1
+            assertEquals(GmsHeartbeatReason.INTERVAL_NOT_ELAPSED, runner.requestAutomaticGuarded(5, caller, session,
+                UUID.randomUUID().toString(), { false }, fence).reason)
             assertEquals(1, launches)
             assertTrue(runner.revokeAutomatic(caller, session.generation, session.id))
             assertFalse("A retired capability is not a fresh cold endpoint", runner.isFreshAutomaticEndpoint())
@@ -292,6 +298,21 @@ class GmsAutomaticHeartbeatTest {
             assertEquals(1, launches)
         } finally { runner.close() }
     }
+    @Test fun aLateUnsentResultCannotShortenConcurrentManualCooldown() {
+        var time = 0L
+        val gate = GmsAutomaticHeartbeatGate { time }
+        val cap = gate.newCapability(1, sample, caller, Lifetime())
+        assertTrue(gate.arm(cap) { false })
+        time += GMS_AUTO_HEARTBEAT_INTERVAL_MILLIS
+        assertSame(cap, gate.prepare(cap.session, caller, UUID.randomUUID().toString()).first)
+        gate.manualEvent()
+        gate.ended(cap, GmsHeartbeatResult.notSent(2, GmsHeartbeatReason.OBSERVATION_UNKNOWN), true)
+        time += GMS_AUTO_HEARTBEAT_INTERVAL_MILLIS - 1
+        assertEquals(GmsHeartbeatReason.INTERVAL_NOT_ELAPSED,
+            gate.prepare(cap.session, caller, UUID.randomUUID().toString()).second)
+        time++
+        assertSame(cap, gate.prepare(cap.session, caller, UUID.randomUUID().toString()).first)
+    }
     @Test fun finalLaunchAndRevokeAreOrderedButRevokeDoesNotWaitForCommandCompletion() {
         var time = 0L
         val gate = GmsAutomaticHeartbeatGate { time }
@@ -321,7 +342,7 @@ class GmsAutomaticHeartbeatTest {
         val gate = GmsAutomaticHeartbeatGate { 0L }
         val first = gate.newCapability(1, sample, caller, Lifetime())
         assertTrue(gate.arm(first) { false })
-        gate.workerEntered(); gate.ended(first, GmsHeartbeatStatus.UNKNOWN, settled = false)
+        gate.workerEntered(); gate.ended(first, GmsHeartbeatResult.unknown(1, GmsHeartbeatReason.TIMED_OUT), settled = false)
         val second = gate.newCapability(2, sample, caller, Lifetime())
         assertFalse(gate.arm(second) { false })
         gate.workerExited(); assertTrue(gate.arm(second) { false })

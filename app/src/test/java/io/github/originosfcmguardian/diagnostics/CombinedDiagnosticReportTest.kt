@@ -28,6 +28,7 @@ class CombinedDiagnosticReportTest {
         val report = buildCombinedDiagnosticReport(HomeUiState(fcmRecovery = recovery), environment(), 9000)
         val json = encodeCombinedDiagnosticReport(report).toString(Charsets.UTF_8)
         assertTrue(json.contains("\"reconnectedAtEpochMillis\":null"))
+        assertTrue(json.contains("\"reconnectHistoryScope\":\"FIRST_REQUEST_NETWORK_CHANGE_AND_UP_TO_THREE_RECENT_AUTOMATIC_RETRIES\""))
         assertTrue(json.contains("\"trigger\":\"NETWORK_CHANGED\",\"shellNetwork\":\"VPN_WIFI\""))
         assertTrue(json.contains("\"requestStatus\":\"NO_RECEIPT\""))
         assertTrue(json.contains("\"requestReason\":\"COMMAND_ACCEPTED\""))

@@ -375,8 +375,13 @@ internal class DaemonFcmProtection(
                         recovery.read().let { it.configured && it.binding == binding && it.consumed(operation) } &&
                         (operation != FcmRecoveryOperation.PRESENT_DISCONNECTED_MCS || shell.disconnectedNetwork())
                 }.use {
-                    return shell.recover(nextId(), guardian.identity.uid, binding, authorizeDispatch,
+                    val result = shell.recover(nextId(), guardian.identity.uid, binding, authorizeDispatch,
                         { !memoryOwnerCurrent(pinned) }, operation, flight.fence, retry)
+                    // Reconnect uses the same MCS action. Do not follow it with an overdue
+                    // online heartbeat on the same readback or on the very next poll.
+                    if (operation == FcmRecoveryOperation.PRESENT_DISCONNECTED_MCS &&
+                        result.status != FcmRecoveryStatus.NOT_SENT) deadline?.reset(elapsed())
+                    return result
                 }
             }
             override fun observationRecord(sample: GmsConnectionObservation.Sample?, authorized: Boolean,
@@ -564,6 +569,10 @@ internal class DaemonFcmProtection(
         }
         val clock = deadline ?: return null
         if (clock.remaining(elapsed()) > 0) return null
+        // The ordinary poll already ran. Leave an overdue heartbeat due until a useful
+        // sample arrives. The runner still independently rechecks before dispatch.
+        if (GmsHeartbeatPolicy.rejection(observation ?: return null, elapsed()) != null ||
+            !shell.usableNetwork()) return null
         if (!authorized(pinned)) { revokeRetained(); return null }
         val ticket = owner.admit("heartbeat:$epoch:${active.bindingDigest}") ?: return null
         val flight = Flight(DaemonProcessExecutionFence(owner, ticket))
@@ -593,7 +602,7 @@ internal class DaemonFcmProtection(
                 revokeRetained()
             }
             flight.bookkeepingDone = true
-            clock.reset(elapsed())
+            clock.reset(elapsed(), result)
             return result
         } finally {
             if (!runnerEntered) {

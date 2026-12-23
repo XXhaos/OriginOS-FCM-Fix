@@ -54,6 +54,8 @@ class DaemonFcmProtectionTest {
         var lastFence: PrivilegedExecutionFence? = null
         var process = Child()
         var heartbeatUnknown = false
+        var refusal: GmsHeartbeatReason? = null
+        val attemptIds = mutableSetOf<String>()
         var workerIdle = true
         var derivations = 0
         var digestReads = 0
@@ -157,6 +159,11 @@ class DaemonFcmProtectionTest {
                 cancelled: () -> Boolean, fence: PrivilegedExecutionFence): GmsHeartbeatResult {
                 assertEquals(attempt, domains.heartbeat.read()?.pendingAttempt)
                 assertTrue(domains.heartbeat.unsettledPending())
+                assertTrue(attemptIds.add(attempt))
+                refusal?.let {
+                    fence.workerSettled(PrivilegedExecutionSettlement.NOT_STARTED)
+                    return GmsHeartbeatResult.notSent(id, it)
+                }
                 assertTrue(fence.prepare()); assertNotNull(fence.start { pulses++; Child() })
                 fence.workerSettled(PrivilegedExecutionSettlement.PROCESS_EXIT_CONFIRMED)
                 return if (heartbeatUnknown) GmsHeartbeatResult.unknown(id, GmsHeartbeatReason.TIMED_OUT)
@@ -422,6 +429,44 @@ class DaemonFcmProtectionTest {
         Fixture().use { f ->
             f.state = GcmConnectionState.REPORTED_CONNECTED; f.poll()
             assertNull(f.domains.heartbeat.read()); assertEquals(0, f.arms)
+        }
+    }
+
+    @Test fun unknownPollLeavesOverdueHeartbeatDueAndTransientRefusalGetsOneFreshCheck() = runBlocking {
+        Fixture(child = true).use { f ->
+            f.state = GcmConnectionState.REPORTED_CONNECTED
+            f.poll()
+            f.readUnknown = true
+            f.now.addAndGet(GMS_AUTO_HEARTBEAT_INTERVAL_MILLIS * 3)
+            f.poll()
+            assertTrue(f.attemptIds.isEmpty())
+            f.readUnknown = false
+            f.refusal = GmsHeartbeatReason.OBSERVATION_UNKNOWN
+            assertEquals(GmsHeartbeatStatus.NOT_SENT, f.poll().heartbeat?.status)
+            assertFalse(f.domains.heartbeat.unsettledPending())
+            assertEquals(1, f.attemptIds.size)
+            f.refusal = null
+            f.poll(); assertEquals(0, f.pulses)
+            f.poll(); assertEquals(1, f.pulses)
+            assertEquals(2, f.attemptIds.size)
+            assertEquals(1, f.arms)
+            repeat(3) { f.poll() }; assertEquals(1, f.pulses)
+        }
+    }
+
+    @Test fun recoveryAtHeartbeatDeadlineDoesNotSendASecondMcsOnReconnect() = runBlocking {
+        Fixture(child = true).use { f ->
+            f.state = GcmConnectionState.REPORTED_CONNECTED
+            f.poll()
+            f.now.addAndGet(GMS_AUTO_HEARTBEAT_INTERVAL_MILLIS)
+            f.state = GcmConnectionState.REPORTED_DISCONNECTED
+            f.beforePrepare = { f.state = GcmConnectionState.REPORTED_CONNECTED }
+            f.poll()
+            assertEquals(1, f.writes)
+            assertEquals(0, f.pulses)
+            f.now.addAndGet(GMS_AUTO_HEARTBEAT_INTERVAL_MILLIS - 30_001)
+            f.poll(); assertEquals(0, f.pulses)
+            f.poll(); assertEquals(1, f.pulses)
         }
     }
 
